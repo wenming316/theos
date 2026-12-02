@@ -1,1 +1,44 @@
+name: 编译微信整合插件
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    name: 在 macOS 上用 Theos 编译
+    runs-on: macos-14
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Theos 与 iOS SDK
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-src: 'https://github.com/theos/theos'
+          theos-sdks: 'https://github.com/theos/sdks'
+          theos-sdks-branch: 'master'
+
+      - name: 编译 tweak
+        run: |
+          set -e
+          make clean
+          make
+          ls -la .theos/obj/
+          file .theos/obj/WeChatMerged.dylib
+
+      - name: 整理产物
+        run: |
+          set -e
+          mkdir -p artifacts
+          cp .theos/obj/WeChatMerged.dylib artifacts/WeChatMerged.dylib
+          ls -la artifacts/
+
+      - name: 上传 dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: WeChatMerged-dylib
+          path: artifacts/WeChatMerged.dylib
+          if-no-files-found: error
 
