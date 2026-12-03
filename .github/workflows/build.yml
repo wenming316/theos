@@ -25,13 +25,15 @@ jobs:
           set -e
           make clean
           make
-          ls -la .theos/obj/
-          file .theos/obj/WeChatMerged.dylib
+          # Theos 默认产物在 .theos/obj/debug/（DEBUG 模式）
+          ls -la ".theos/obj/debug/"
+          file ".theos/obj/debug/WeChatMerged.dylib"
 
       - name: 校验产物（必须无 substrate 依赖）
         run: |
           set -e
-          D=.theos/obj/WeChatMerged.dylib
+          D=".theos/obj/debug/WeChatMerged.dylib"
+          test -f "$D" || { echo ">>> 产物不存在"; exit 1; }
           echo "--- 架构 ---"
           lipo -info "$D"
           echo "--- 未定义符号中不得出现 substrate ---"
@@ -45,19 +47,14 @@ jobs:
           nm -u "$D"
           echo "--- 依赖的库 ---"
           otool -L "$D"
-
-      - name: ldid 签名（TrollFools 需要 ad-hoc 签名）
-        run: |
-          set -e
-          D=.theos/obj/WeChatMerged.dylib
-          ldid -S "$D"
-          ldid -h "$D" | head -20
+          echo "--- minos / sdk ---"
+          otool -l "$D" | grep -A4 LC_BUILD_VERSION | head -8
 
       - name: 整理产物
         run: |
           set -e
           mkdir -p artifacts
-          cp .theos/obj/WeChatMerged.dylib artifacts/WeChatMerged.dylib
+          cp ".theos/obj/debug/WeChatMerged.dylib" artifacts/WeChatMerged.dylib
           ls -la artifacts/
 
       - name: 上传 dylib
