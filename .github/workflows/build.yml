@@ -28,6 +28,31 @@ jobs:
           ls -la .theos/obj/
           file .theos/obj/WeChatMerged.dylib
 
+      - name: 校验产物（必须无 substrate 依赖）
+        run: |
+          set -e
+          D=.theos/obj/WeChatMerged.dylib
+          echo "--- 架构 ---"
+          lipo -info "$D"
+          echo "--- 未定义符号中不得出现 substrate ---"
+          if nm -u "$D" | grep -iE "MSHook|substrate|ellekit"; then
+            echo ">>> 致命错误：产物依赖 Substrate，TrollFools 下会闪退"
+            exit 1
+          else
+            echo "OK: 无 substrate 依赖"
+          fi
+          echo "--- 全部未定义符号 ---"
+          nm -u "$D"
+          echo "--- 依赖的库 ---"
+          otool -L "$D"
+
+      - name: ldid 签名（TrollFools 需要 ad-hoc 签名）
+        run: |
+          set -e
+          D=.theos/obj/WeChatMerged.dylib
+          ldid -S "$D"
+          ldid -h "$D" | head -20
+
       - name: 整理产物
         run: |
           set -e
@@ -41,4 +66,3 @@ jobs:
           name: WeChatMerged-dylib
           path: artifacts/WeChatMerged.dylib
           if-no-files-found: error
-

@@ -2,8 +2,7 @@ Package: com.merged.wechat
 Name: WeChatMerged
 Version: 1.0
 Architecture: iphoneos-arm
-Description: 微信插件统一设置入口 + 隐私防护（Theos 原生编译）
+Description: 微信插件统一设置入口 + 隐私防护（Theos 原生编译，无 Substrate 依赖）
 Maintainer: local
 Author: local
 Section: Tweaks
-Depends: mobilesubstrate
