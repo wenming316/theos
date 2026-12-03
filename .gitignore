@@ -1,0 +1,4 @@
+*.o
+*.dylib
+sdks/
+avail_stub.c
