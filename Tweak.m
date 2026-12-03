@@ -362,6 +362,7 @@ static void WMSetupPrivacy(void) {
 
 // 记录实际命中的类名，供诊断页展示（在 6b 节定义，此处前向声明）
 static NSMutableArray *g_foundClasses = nil;
+static NSMutableArray *g_topPages = nil;      // 被判定为「顶层页面」的类
 static BOOL g_entryInserted = NO;   // 是否已成功往设置页插入入口 cell
 
 // 前向声明（第 6c 节实现）
@@ -370,6 +371,7 @@ static void WMOpenPanel(void);
 static Ivar WMFindIvar(Class cls, const char *name);
 static BOOL WMClassImplementsChain(Class cls, SEL sel);
 static BOOL WMFabVisible(void);
+static BOOL WMTopLevelPage(NSString *name);
 
 // ============================================================
 // 4. 设置面板控制器
@@ -480,8 +482,9 @@ static BOOL WMFabVisible(void);
 
     NSMutableString *d = [NSMutableString string];
     [d appendFormat:@"微信版本：%@\n", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知"];
-    [d appendFormat:@"已命中设置页类：%@\n",
-        (g_foundClasses.count ? [g_foundClasses componentsJoinedByString:@", "] : @"（未命中）")];
+    [d appendFormat:@"顶层页面（会插入口）：%@\n",
+        (g_topPages.count ? [g_topPages componentsJoinedByString:@", "] : @"（未判定到）")];
+    [d appendFormat:@"已扫描设置页类：%lu 个\n", (unsigned long)g_foundClasses.count];
     [d appendFormat:@"设置页入口：%@\n",
         (g_entryInserted ? @"已插入 ✓" : @"未插入（用右下角悬浮球进入）")];
     [d appendFormat:@"悬浮球：%@\n", (WMFabVisible() ? @"已显示 ✓" : @"未显示")];
@@ -557,6 +560,13 @@ static void WMInsertCell(id vc) {
     static char kWMInserted;
     if (objc_getAssociatedObject(vc, &kWMInserted)) return;
 
+    // 只往顶层页面（「我」页 / 设置页）插入口。
+    // 否则扫描到的五十多个子设置页里都会冒出一个入口，非常难看。
+    NSString *cn = NSStringFromClass(object_getClass(vc));
+    if (!WMTopLevelPage(cn)) return;
+    if (!g_topPages) g_topPages = [NSMutableArray array];
+    if (![g_topPages containsObject:cn]) [g_topPages addObject:cn];
+
     id mgr = nil;
     // 【修正】原来只查类自身的 ivar，微信属性在基类上 → 永远拿不到。
     // 现在：先走 KVC（会触发 getter，属性是 lazy 的也没问题），再沿继承链找 ivar。
@@ -587,9 +597,11 @@ static void WMInsertCell(id vc) {
     // 构造 cell：依次尝试微信已知的几种构造器签名
     NSArray *builders = @[
         @"normalCellForSel:target:title:rightValue:WithDisclosureIndicator:",
+        @"normalCellForSel:target:title:rightValue:accessoryType:",
+        @"normalCellForSel:target:title:rightValue:imageName:accessoryType:",
         @"normalCellForSel:target:title:rightValue:",
-        @"normalCellForSel:title:rightValue:",
-        @"normalCellForSel:target:title:rightValue:imageName:accessoryType:"
+        @"normalCellForSel:target:title:accessoryType:",
+        @"normalCellForSel:target:title:"
     ];
     __unsafe_unretained id cell = nil;
     for (NSString *bn in builders) {
@@ -617,7 +629,10 @@ static void WMInsertCell(id vc) {
         for (NSString *part in parts) {
             if (idx >= isig.numberOfArguments) break;
             NSString *p = [part lowercaseString];
-            if ([p isEqualToString:@"forsel"] || [p isEqualToString:@"sel"]) {
+            // 【修正】原来用 isEqualToString:@"forsel" 全等匹配，而实际参数名是
+            // "normalCellForSel" —— 全等不成立 → selector 参数被填成 nil，
+            // 结果 cell 能显示但**点击毫无反应**。改为后缀匹配。
+            if ([p hasSuffix:@"forsel"] || [p isEqualToString:@"sel"]) {
                 [inv setArgument:&as atIndex:idx];
             } else if ([p isEqualToString:@"target"]) {
                 [inv setArgument:&tgt atIndex:idx];
@@ -713,6 +728,7 @@ static void WMInsertCell(id vc) {
 // 保存原始实现（按类名分别保存，避免多个类互相覆盖）
 static NSMutableDictionary *g_origVdl = nil;   // clsName -> NSValue(IMP)
 static NSMutableDictionary *g_origVwa = nil;   // clsName -> NSValue(IMP)
+static NSMutableDictionary *g_origAFS = nil;   // clsName -> NSValue(IMP)  addFunctionSection
 
 static void *WMOrigIMP(NSMutableDictionary *d, NSString *clsName) {
     if (!d) return NULL;
@@ -781,6 +797,17 @@ static void WMViewWillAppear(id self, SEL _cmd, BOOL a) {
                    dispatch_get_main_queue(), ^{ WMInsertCell(self); });
 }
 
+// 被替换的 addFunctionSection（微信「我」页添加功能分区的官方扩展点）。
+// wcplugins 就是 hook MoreViewController 的这个方法来插入插件入口的 ——
+// 这是经过实战验证的插入时机，比等 viewDidLoad 更稳。
+static void WMAddFunctionSection(id self, SEL _cmd) {
+    NSString *cn = NSStringFromClass(object_getClass(self));
+    void *orig = WMOrigIMP(g_origAFS, cn);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ WMInsertCell(self); });
+}
+
 // 给某个类装上 hook（重复调用会自动跳过）
 static void WMHookSettingsClass(NSString *clsName) {
     Class cls = NSClassFromString(clsName);
@@ -788,6 +815,7 @@ static void WMHookSettingsClass(NSString *clsName) {
 
     if (!g_origVdl) g_origVdl = [NSMutableDictionary dictionary];
     if (!g_origVwa) g_origVwa = [NSMutableDictionary dictionary];
+    if (!g_origAFS) g_origAFS = [NSMutableDictionary dictionary];
     if (g_origVdl[clsName] || g_origVwa[clsName]) return;   // 已经 hook 过
 
     SEL vdl = NSSelectorFromString(@"viewDidLoad");
@@ -827,12 +855,25 @@ static void WMHookSettingsClass(NSString *clsName) {
         g_origVwa[clsName] = [NSValue valueWithPointer:supIMP];
         WMLog(@"hooked %@ viewWillAppear: (added, inherit=%@)", clsName, supIMP ? @"yes" : @"none");
     }
+
+    // ---- addFunctionSection（「我」页的官方扩展点，实战验证过）----
+    SEL afs = NSSelectorFromString(@"addFunctionSection");
+    if (WMClassImplements(cls, afs)) {
+        Method m = class_getInstanceMethod(cls, afs);
+        if (m) {
+            IMP old = method_setImplementation(m, (IMP)WMAddFunctionSection);
+            if (old) g_origAFS[clsName] = [NSValue valueWithPointer:old];
+            WMLog(@"hooked %@ addFunctionSection", clsName);
+        }
+    }
 }
 
 // 兜底：等微信主类都注册完再 hook
 static void WMInstall(void) {
-    // 三个候选类名都试，哪个存在 hook 哪个（重复调用内部自动去重）
-    NSArray *cands = @[@"SettingViewController", @"NewSettingViewController", @"MoreViewController"];
+    // 候选类名来自 6 个实战插件里提取出的真实类名
+    NSArray *cands = @[@"SettingViewController", @"NewSettingViewController",
+                       @"MoreViewController", @"UIMoreViewController",
+                       @"WCSettingsViewController"];
     for (NSString *n in cands) WMHookSettingsClass(n);
 }
 
@@ -869,12 +910,39 @@ static BOOL WMLooksLikeSettingsVC(Class cls) {
     return NO;
 }
 
-// 名称启发式：明显不是页面控制器的关键词（cell / item / header / model …）
-static BOOL WMIsAuxiliaryName(NSString *name) {
-    for (NSString *kw in @[@"Cell", @"Item", @"Header", @"Footer", @"Row",
-                            @"Model", @"Data", @"Param", @"Config", @"Helper",
-                            @"Manager", @"View", @"Label", @"Button"]) {
-        if ([name rangeOfString:kw].location != NSNotFound) return YES;
+// 判断类名是否像一个「页面控制器」。
+//
+// 【真机反馈后的关键修正】上一版用「类名包含 View/Cell/Item/Header… 就排除」
+// 来过滤噪声，结果把 **SettingViewController / NewSettingViewController /
+// MoreViewController 这三个最关键的类全过滤掉了** —— 真机上诊断栏显示的
+// 全是 MPVolumeSettingsController 这类**子设置页**，顶层设置页一个都没有，
+// 所以入口插不进去。
+//
+// 正确做法：**要求类名以 Controller 结尾**（页面控制器的命名惯例），
+// 再排除少量确实不是页面的词（Cell/Item/Header/Footer/Row）。
+static BOOL WMPageControllerName(NSString *name) {
+    if (!name.length) return NO;
+    if (![name hasSuffix:@"Controller"]) return NO;
+    for (NSString *kw in @[@"Cell", @"Item", @"Header", @"Footer", @"Row"]) {
+        if ([name rangeOfString:kw].location != NSNotFound) return NO;
+    }
+    return YES;
+}
+
+// 判断是不是「顶层页面」（微信「我」页 / 设置页）。
+// 只有顶层页面才插入口 cell —— 否则五十多个子设置页里都会冒出一个入口，
+// 非常难看。（顶层类名依据：从 6 个实战插件里提取出的
+//   NewSettingViewController / MoreViewController / WCSettingsViewController）
+static BOOL WMTopLevelPage(NSString *name) {
+    static NSArray *exact = nil;
+    if (!exact) exact = @[@"SettingViewController", @"NewSettingViewController",
+                          @"MoreViewController", @"UIMoreViewController",
+                          @"UIMoreListController",
+                          @"WCSettingsViewController", @"SettingMoreViewController"];
+    if ([exact containsObject:name]) return YES;
+    for (NSString *suffix in @[@"SettingViewController", @"SettingsViewController",
+                               @"MoreViewController", @"MeViewController"]) {
+        if ([name hasSuffix:suffix]) return YES;
     }
     return NO;
 }
@@ -910,12 +978,12 @@ static void WMScanForSettingsClasses(void) {
                 nameHit = YES; break;
             }
         }
-        if (!nameHit) continue;
-        if (WMIsAuxiliaryName(name)) continue;
+if (!nameHit) continue;
+            if (!WMPageControllerName(name)) continue;
 
-        if (WMLooksLikeSettingsVC(cls)) [strong addObject:name];
-        else if ([name rangeOfString:@"Setting" options:NSCaseInsensitiveSearch].location != NSNotFound)
-            [weakHit addObject:name];   // 二级命中：先 hook 上，插不进去也不报错
+            if (WMLooksLikeSettingsVC(cls)) [strong addObject:name];
+            else if ([name rangeOfString:@"Setting" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                [weakHit addObject:name];   // 二级命中：先 hook 上，插不进去也不报错
     }
     free(classes);
 
@@ -923,7 +991,11 @@ static void WMScanForSettingsClasses(void) {
     NSArray *cands = @[@"SettingViewController", @"NewSettingViewController",
                        @"MoreViewController", @"WCSettingsViewController"];
     NSMutableArray *ordered = [NSMutableArray array];
-    for (NSString *c in cands) if ([strong containsObject:c]) [ordered addObject:c];
+    // 【修正】顶层页面优先排序 —— 诊断面板只展示前几个，
+    // 顶层必须在最前面，否则看到的全是子设置页。
+    for (NSString *h in strong) if (WMTopLevelPage(h)) [ordered addObject:h];
+    for (NSString *h in weakHit) if (WMTopLevelPage(h) && ![ordered containsObject:h]) [ordered addObject:h];
+    for (NSString *c in cands) if ([strong containsObject:c] && ![ordered containsObject:c]) [ordered addObject:c];
     for (NSString *h in strong)
         if (![ordered containsObject:h]) [ordered addObject:h];
     for (NSString *h in weakHit)
@@ -1112,8 +1184,18 @@ static void WMShowDiagnosticAttempt(int depth) {
         return;
     }
     NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知";
-    NSString *cls = g_foundClasses.count
-        ? [g_foundClasses componentsJoinedByString:@", "] : @"（未识别到设置页类）";
+    // 顶层页面优先展示，其余省略（真机反馈：全量列出会把弹窗撑爆）
+    NSMutableArray *show = [NSMutableArray array];
+    if (g_topPages.count) [show addObjectsFromArray:g_topPages];
+    for (NSString *h in g_foundClasses) {
+        if (show.count >= 8) break;
+        if (![show containsObject:h]) [show addObject:h];
+    }
+    NSString *cls = show.count ? [show componentsJoinedByString:@", "] : @"（未识别到设置页类）";
+    if (g_foundClasses.count > show.count)
+        cls = [cls stringByAppendingFormat:@"\n（共扫描 %lu 个类，已省略 %lu 个）",
+               (unsigned long)g_foundClasses.count,
+               (unsigned long)(g_foundClasses.count - show.count)];
     NSString *msg = [NSString stringWithFormat:
         @"✅ 已成功注入微信\n\n"
         @"微信版本：%@\n"
