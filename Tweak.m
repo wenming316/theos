@@ -207,7 +207,11 @@ static void WMSetupPrivacy(void) {
 
     UILabel *d = [[UILabel alloc] initWithFrame:CGRectMake(16, 32, w-110, 20)];
     d.text = f[@"desc"]; d.font = [UIFont systemFontOfSize:12];
-    d.textColor = @available(iOS 13.0, *) ? [UIColor secondaryLabelColor] : [UIColor grayColor];
+    if (@available(iOS 13.0, *)) {
+        d.textColor = [UIColor secondaryLabelColor];
+    } else {
+        d.textColor = [UIColor grayColor];
+    }
     [row addSubview:d];
 
     UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(w-70, 15, 51, 31)];
@@ -249,7 +253,11 @@ static void WMSetupPrivacy(void) {
     foot.text = @"隐私防护：拦截 dumpapp.com 上报、第三方追踪与广告标识符(IDFA)。\nAI / 表情 / 下载等主动使用的功能不受影响。";
     foot.numberOfLines = 3;
     foot.font = [UIFont systemFontOfSize:12];
-    foot.textColor = @available(iOS 13.0, *) ? [UIColor secondaryLabelColor] : [UIColor grayColor];
+    if (@available(iOS 13.0, *)) {
+        foot.textColor = [UIColor secondaryLabelColor];
+    } else {
+        foot.textColor = [UIColor grayColor];
+    }
     [self.view addSubview:foot];
 }
 @end
@@ -275,6 +283,26 @@ static void WMPushSettings(id self, SEL _cmd, id sender) {
     } @catch (NSException *e) {
         WMLog(@"push fail: %@", e.reason);
     }
+}
+
+// 用 NSInvocation 调用，避免 -Warc-performSelector-leaks 警告
+static void WMInvoke0(id target, SEL sel) {
+    if (!target || !sel) return;
+    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+    if (!sig) return;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setSelector:sel];
+    [inv invokeWithTarget:target];
+}
+
+static void WMInvoke1(id target, SEL sel, id arg) {
+    if (!target || !sel) return;
+    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+    if (!sig) return;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    [inv setSelector:sel];
+    [inv setArgument:&arg atIndex:2];
+    [inv invokeWithTarget:target];
 }
 
 // 用微信的 WCTableViewManager 插入分区 + cell
@@ -386,25 +414,25 @@ static void WMInsertCell(id vc) {
     // 添加
     SEL addCell = NSSelectorFromString(@"addCell:");
     if (section && [section respondsToSelector:addCell])
-        [section performSelector:addCell withObject:cell];
+        WMInvoke1(section, addCell, cell);
     else if ([mgr respondsToSelector:addCell])
-        [mgr performSelector:addCell withObject:cell];
+        WMInvoke1(mgr, addCell, cell);
 
     SEL addSec = NSSelectorFromString(@"addSection:");
     if (section && [mgr respondsToSelector:addSec])
-        [mgr performSelector:addSec withObject:section];
+        WMInvoke1(mgr, addSec, section);
 
     // 标记已插入 + 刷新
     objc_setAssociatedObject(vc, &kWMInserted, @YES, OBJC_ASSOCIATION_RETAIN);
     SEL reload = NSSelectorFromString(@"reloadData");
-    if ([mgr respondsToSelector:reload]) [mgr performSelector:reload];
+    if ([mgr respondsToSelector:reload]) WMInvoke0(mgr, reload);
     else {
         id tv = nil;
         if ([vc respondsToSelector:NSSelectorFromString(@"tableView")]) tv = [vc valueForKey:@"tableView"];
         if (!tv && [mgr respondsToSelector:NSSelectorFromString(@"getTableView")]) {
             @try { tv = [mgr valueForKey:@"tableView"]; } @catch (NSException *e) {}
         }
-        if ([tv respondsToSelector:reload]) [tv performSelector:reload];
+        if ([tv respondsToSelector:reload]) WMInvoke0(tv, reload);
     }
     WMLog(@"entry inserted");
 }
