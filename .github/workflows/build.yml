@@ -8,7 +8,7 @@ on:
 jobs:
   build:
     name: 在 macOS 上用 Theos 编译
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
