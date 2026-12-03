@@ -55,6 +55,7 @@ static NSArray *WMFeatures(void) {
         @{ @"key": @"moments",   @"label": @"朋友圈增强",        @"desc": @"朋友圈相关增强" },
         @{ @"key": @"privacy",   @"label": @"隐私防护",          @"desc": @"拦截后台上报 / IDFA（默认开）" },
         @{ @"key": @"fab",       @"label": @"悬浮球入口",        @"desc": @"右下角小圆点，任何页面都能打开面板" },
+        @{ @"key": @"entryHook", @"label": @"设置页入口",        @"desc": @"在指定页面插入「整合插件」入口（改设置后需重启微信）" },
     ];
 }
 
@@ -363,6 +364,8 @@ static void WMSetupPrivacy(void) {
 // 记录实际命中的类名，供诊断页展示（在 6b 节定义，此处前向声明）
 static NSMutableArray *g_foundClasses = nil;
 static NSMutableArray *g_topPages = nil;      // 被判定为「顶层页面」的类
+static NSMutableSet *g_hookedClasses = nil;   // 实际下了 hook 的类（白名单）
+static NSString *g_lastPageClass = nil;       // 打开面板前所在页面的类名
 static BOOL g_entryInserted = NO;   // 是否已成功往设置页插入入口 cell
 
 // 前向声明（第 6c 节实现）
@@ -398,6 +401,39 @@ static BOOL WMTopLevelPage(NSString *name);
 }
 
 - (void)wmCloseSelf { [self dismissViewControllerAnimated:YES completion:nil]; }
+
+- (void)wmSetEntryPage {
+    NSString *cls = g_lastPageClass;
+    if (!cls.length) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"未获取到页面"
+                                                                   message:@"请先退出本面板，走到你想插入入口的那个页面，再点右下角「插件」悬浮球重新打开本面板。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+    NSMutableDictionary *c = WMReadConf();
+    c[@"entryClass"] = cls;
+    WMWriteConf(c);
+    WMInvalidateConf();
+    WMLog(@"entry class set to %@", cls);
+
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"入口页已设定"
+                                                               message:[NSString stringWithFormat:
+            @"已把「%@」设为入口页。\n\n现在完全退出微信（不是切后台）再重开，进入那个页面时底部就会出现「整合插件」入口。", cls]
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+    [self wmRebuild];
+}
+
+- (void)wmClearEntryPage {
+    NSMutableDictionary *c = WMReadConf();
+    [c removeObjectForKey:@"entryClass"];
+    WMWriteConf(c);
+    WMInvalidateConf();
+    [self wmRebuild];
+}
 
 - (void)viewWillAppear:(BOOL)a { [super viewWillAppear:a]; [self wmRebuild]; }
 
@@ -447,19 +483,86 @@ static BOOL WMTopLevelPage(NSString *name);
     for (UIView *v in [self.view.subviews copy]) [v removeFromSuperview];
     CGFloat w = self.view.bounds.size.width;
 
+    // 内容较多（7 个开关 + 入口页设置 + 诊断），放进滚动视图，
+    // 否则小屏上后面的内容根本看不到。
+    UIScrollView *sv = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    sv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    sv.alwaysBounceVertical = YES;
+    [self.view addSubview:sv];
+
     UILabel *h = [[UILabel alloc] initWithFrame:CGRectMake(16, 20, w-32, 44)];
     h.text = @"整合插件 · 功能设置\n（开关即时保存，部分功能需重启微信生效）";
     h.numberOfLines = 2;
     h.font = [UIFont boldSystemFontOfSize:14];
-    [self.view addSubview:h];
+    [sv addSubview:h];
 
     CGFloat y = 78;
     for (NSDictionary *f in WMFeatures()) {
-        [self.view addSubview:[self wmRow:f y:y w:w]];
+        [sv addSubview:[self wmRow:f y:y w:w]];
         y += 62;
     }
 
-    UILabel *foot = [[UILabel alloc] initWithFrame:CGRectMake(16, y+16, w-32, 70)];
+    // ================= 入口页设置 =================
+    y += 10;
+    UILabel *et = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 22)];
+    et.text = @"入口页设置";
+    et.font = [UIFont boldSystemFontOfSize:13];
+    [sv addSubview:et];
+    y += 26;
+
+    UILabel *ed = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 56)];
+    ed.text = @"微信各版本的设置页类名不一样，插件不猜。做法：\n"
+               @"① 走到你想插入入口的那个页面（如「我」或「我 → 设置」）\n"
+               @"② 点右下角「插件」悬浮球打开本面板\n"
+               @"③ 点下面按钮把它设为入口页 → 完全退出微信重开即生效";
+    ed.numberOfLines = 4;
+    ed.font = [UIFont systemFontOfSize:12];
+    ed.textColor = [UIColor grayColor];
+    [sv addSubview:ed];
+    y += 60;
+
+    NSString *cur = g_lastPageClass.length ? g_lastPageClass : @"?";
+    UILabel *curL = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 20)];
+    curL.text = [NSString stringWithFormat:@"当前页面类名：%@", cur];
+    curL.font = [UIFont systemFontOfSize:13];
+    [sv addSubview:curL];
+    y += 24;
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.frame = CGRectMake(16, y, w-32, 40);
+    [btn setTitle:@"把当前页面设为入口页" forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    btn.backgroundColor = [UIColor colorWithRed:0.10 green:0.58 blue:0.90 alpha:1.0];
+    btn.layer.cornerRadius = 8;
+    btn.titleLabel.font = [UIFont systemFontOfSize:15];
+    [btn addTarget:self action:@selector(wmSetEntryPage)
+ forControlEvents:UIControlEventTouchUpInside];
+    [sv addSubview:btn];
+    y += 48;
+
+    NSString *entry = [WMReadConf()[@"entryClass"] description];
+    if (![entry isKindOfClass:[NSString class]]) entry = @"";
+    UILabel *enL = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-140, 34)];
+    enL.text = entry.length ? [NSString stringWithFormat:@"已设入口页：%@", entry]
+                            : @"已设入口页：（未设置 —— 现在只有悬浮球入口）";
+    enL.numberOfLines = 2;
+    enL.font = [UIFont systemFontOfSize:12];
+    enL.textColor = [UIColor grayColor];
+    [sv addSubview:enL];
+
+    if (entry.length) {
+        UIButton *clr = [UIButton buttonWithType:UIButtonTypeSystem];
+        clr.frame = CGRectMake(w-128, y, 112, 30);
+        [clr setTitle:@"清除设定" forState:UIControlStateNormal];
+        clr.titleLabel.font = [UIFont systemFontOfSize:13];
+        [clr addTarget:self action:@selector(wmClearEntryPage)
+      forControlEvents:UIControlEventTouchUpInside];
+        [sv addSubview:clr];
+    }
+    y += 42;
+
+    // ================= 隐私说明 =================
+    UILabel *foot = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 70)];
     foot.text = @"隐私防护：已拦截 6 个插件自带的自家后台上报（dumpapp / ttson / pkc 等）"
                  @"与共用追踪 SDK，并屏蔽广告标识符(IDFA)。\n"
                  @"AI / 表情 / 下载等你主动使用的第三方服务不受影响。";
@@ -470,24 +573,25 @@ static BOOL WMTopLevelPage(NSString *name);
     } else {
         foot.textColor = [UIColor grayColor];
     }
-    [self.view addSubview:foot];
+    [sv addSubview:foot];
+    y += 78;
 
-    // ---- 诊断信息 ----
-    y += 96;
+    // ================= 诊断信息 =================
     UILabel *diagTitle = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 22)];
     diagTitle.text = @"运行诊断";
     diagTitle.font = [UIFont boldSystemFontOfSize:13];
-    [self.view addSubview:diagTitle];
+    [sv addSubview:diagTitle];
     y += 24;
 
     NSMutableString *d = [NSMutableString string];
     [d appendFormat:@"微信版本：%@\n", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知"];
-    [d appendFormat:@"顶层页面（会插入口）：%@\n",
-        (g_topPages.count ? [g_topPages componentsJoinedByString:@", "] : @"（未判定到）")];
-    [d appendFormat:@"已扫描设置页类：%lu 个\n", (unsigned long)g_foundClasses.count];
+    [d appendFormat:@"当前页面类名：%@\n", cur];
+    [d appendFormat:@"已 hook 的类：%@\n",
+        (g_hookedClasses.count ? [[g_hookedClasses allObjects] componentsJoinedByString:@", "] : @"（无）")];
     [d appendFormat:@"设置页入口：%@\n",
-        (g_entryInserted ? @"已插入 ✓" : @"未插入（用右下角悬浮球进入）")];
+        (g_entryInserted ? @"已插入 ✓" : @"未插入")];
     [d appendFormat:@"悬浮球：%@\n", (WMFabVisible() ? @"已显示 ✓" : @"未显示")];
+    [d appendFormat:@"已扫描到的设置页类：%lu 个\n", (unsigned long)g_foundClasses.count];
     [d appendFormat:@"已拦截请求：%lu 次\n", (unsigned long)g_blockedCount];
     if (g_blockedList.count) {
         [d appendFormat:@"拦截域名：%@\n", [g_blockedList componentsJoinedByString:@"、"]];
@@ -496,12 +600,15 @@ static BOOL WMTopLevelPage(NSString *name);
     }
     [d appendFormat:@"配置目录：%@", WMConfPath()];
 
-    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 150)];
+    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 170)];
     diag.text = d;
-    diag.numberOfLines = 8;
+    diag.numberOfLines = 10;
     diag.font = [UIFont systemFontOfSize:11];
     diag.textColor = [UIColor grayColor];
-    [self.view addSubview:diag];
+    [sv addSubview:diag];
+    y += 180;
+
+    sv.contentSize = CGSizeMake(w, y);
 }
 @end
 
@@ -533,23 +640,33 @@ static void WMPushSettings(id self, SEL _cmd) {
 }
 
 // 用 NSInvocation 调用，避免 -Warc-performSelector-leaks 警告
+// 【加固】全部包 @try/@catch：调用微信内部方法一旦抛 ObjC 异常，
+// 没有保护会直接把微信的页面搞崩（这正是「点『我』白屏闪退」的一类原因）。
 static void WMInvoke0(id target, SEL sel) {
     if (!target || !sel) return;
-    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
-    if (!sig) return;
-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-    [inv setSelector:sel];
-    [inv invokeWithTarget:target];
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig) return;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        [inv setSelector:sel];
+        [inv invokeWithTarget:target];
+    } @catch (NSException *e) {
+        WMLog(@"invoke0 %@ fail: %@", sel, e.reason);
+    }
 }
 
 static void WMInvoke1(id target, SEL sel, id arg) {
     if (!target || !sel) return;
-    NSMethodSignature *sig = [target methodSignatureForSelector:sel];
-    if (!sig) return;
-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-    [inv setSelector:sel];
-    [inv setArgument:&arg atIndex:2];
-    [inv invokeWithTarget:target];
+    @try {
+        NSMethodSignature *sig = [target methodSignatureForSelector:sel];
+        if (!sig) return;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        [inv setSelector:sel];
+        [inv setArgument:&arg atIndex:2];
+        [inv invokeWithTarget:target];
+    } @catch (NSException *e) {
+        WMLog(@"invoke1 %@ fail: %@", sel, e.reason);
+    }
 }
 
 // 用微信的 WCTableViewManager 插入分区 + cell
@@ -560,10 +677,11 @@ static void WMInsertCell(id vc) {
     static char kWMInserted;
     if (objc_getAssociatedObject(vc, &kWMInserted)) return;
 
-    // 只往顶层页面（「我」页 / 设置页）插入口。
-    // 否则扫描到的五十多个子设置页里都会冒出一个入口，非常难看。
+    // 只往**已 hook 的白名单类**插入口。
+    // 之前用「顶层页面」名称规则判定，扫描到的 197 个类里混着大量子设置页；
+    // 现在改成精确白名单 —— 只有明确指定的那一个类才会被插入。
     NSString *cn = NSStringFromClass(object_getClass(vc));
-    if (!WMTopLevelPage(cn)) return;
+    if (!g_hookedClasses || ![g_hookedClasses containsObject:cn]) return;
     if (!g_topPages) g_topPages = [NSMutableArray array];
     if (![g_topPages containsObject:cn]) [g_topPages addObject:cn];
 
@@ -770,7 +888,9 @@ static BOOL WMClassImplementsChain(Class cls, SEL sel) {
     return NO;
 }
 
-// 取某个方法在继承链上的实现（用于 class_addMethod 后转发给父类）
+// 取某个方法在继承链上的实现
+// （现已不再使用 class_addMethod 转发父类，故此处保留为备用）
+__attribute__((unused))
 static IMP WMSuperImplementation(Class cls, SEL sel) {
     Class sup = class_getSuperclass(cls);
     if (!sup) return NULL;
@@ -808,7 +928,13 @@ static void WMAddFunctionSection(id self, SEL _cmd) {
                    dispatch_get_main_queue(), ^{ WMInsertCell(self); });
 }
 
-// 给某个类装上 hook（重复调用会自动跳过）
+// 给某个类装上 hook
+//
+// 【重构 · 关键】只替换「**该类自己实现**」的方法，**绝不用 class_addMethod 新增**。
+// 上一版对扫描到的 197 个类都用 class_addMethod 注入了 viewDidLoad / viewWillAppear:，
+// 这会**覆盖该类继承来的实现**；一旦转发目标算错，微信页面就白屏、点「我」直接闪退。
+// 现在改为：类自己没实现 → 就不 hook 这个方法 → 绝不改变微信原有行为链。
+__attribute__((unused))
 static void WMHookSettingsClass(NSString *clsName) {
     Class cls = NSClassFromString(clsName);
     if (!cls) { WMLog(@"class %@ not found", clsName); return; }
@@ -817,6 +943,8 @@ static void WMHookSettingsClass(NSString *clsName) {
     if (!g_origVwa) g_origVwa = [NSMutableDictionary dictionary];
     if (!g_origAFS) g_origAFS = [NSMutableDictionary dictionary];
     if (g_origVdl[clsName] || g_origVwa[clsName]) return;   // 已经 hook 过
+    if (!g_hookedClasses) g_hookedClasses = [NSMutableSet set];
+    [g_hookedClasses addObject:clsName];
 
     SEL vdl = NSSelectorFromString(@"viewDidLoad");
     SEL vwa = NSSelectorFromString(@"viewWillAppear:");
@@ -827,18 +955,10 @@ static void WMHookSettingsClass(NSString *clsName) {
         if (m) {
             IMP old = method_setImplementation(m, (IMP)WMViewDidLoad);
             if (old) g_origVdl[clsName] = [NSValue valueWithPointer:old];
-            WMLog(@"hooked %@ viewDidLoad (own impl)", clsName);
+            WMLog(@"hooked %@ viewDidLoad", clsName);
         }
     } else {
-        // 该类未自己实现：用 class_addMethod 在本类新增并**转发给父类实现**。
-        //
-        // 【修正】原来这里把原 IMP 存成了 NULL，导致微信设置页的
-        // viewDidLoad 被完全顶掉、**一行都不执行** —— 页面表现就是
-        // 表格空白、cell 插不进去，甚至直接卡死。
-        IMP supIMP = WMSuperImplementation(cls, vdl);
-        WMAddMethod(cls, vdl, (IMP)WMViewDidLoad, "v@:");
-        g_origVdl[clsName] = [NSValue valueWithPointer:supIMP];
-        WMLog(@"hooked %@ viewDidLoad (added, inherit=%@)", clsName, supIMP ? @"yes" : @"none");
+        WMLog(@"%@ has no own viewDidLoad -> skip (不再新增方法)", clsName);
     }
 
     // ---- viewWillAppear: ----
@@ -847,13 +967,10 @@ static void WMHookSettingsClass(NSString *clsName) {
         if (m) {
             IMP old = method_setImplementation(m, (IMP)WMViewWillAppear);
             if (old) g_origVwa[clsName] = [NSValue valueWithPointer:old];
-            WMLog(@"hooked %@ viewWillAppear: (own impl)", clsName);
+            WMLog(@"hooked %@ viewWillAppear:", clsName);
         }
     } else {
-        IMP supIMP = WMSuperImplementation(cls, vwa);
-        WMAddMethod(cls, vwa, (IMP)WMViewWillAppear, "v@:B");
-        g_origVwa[clsName] = [NSValue valueWithPointer:supIMP];
-        WMLog(@"hooked %@ viewWillAppear: (added, inherit=%@)", clsName, supIMP ? @"yes" : @"none");
+        WMLog(@"%@ has no own viewWillAppear: -> skip", clsName);
     }
 
     // ---- addFunctionSection（「我」页的官方扩展点，实战验证过）----
@@ -868,13 +985,32 @@ static void WMHookSettingsClass(NSString *clsName) {
     }
 }
 
-// 兜底：等微信主类都注册完再 hook
+// 安装 hook：只 hook **极少数**目标类
+//   ① 用户在面板里指定的「入口页」类（最可靠）
+//   ② 少量精确候选类名（来自实战插件提取）
+// 不再批量 hook 扫描到的所有类 —— 那正是白屏闪退的根源。
+//
+// 【注意】UIMoreListController 虽然在 8.0.80 里存在，但它很可能**就是「我」页**
+// 本体，hook 它风险最大，所以**不在默认候选里**，只能由用户手动指定。
 static void WMInstall(void) {
-    // 候选类名来自 6 个实战插件里提取出的真实类名
-    NSArray *cands = @[@"SettingViewController", @"NewSettingViewController",
-                       @"MoreViewController", @"UIMoreViewController",
-                       @"WCSettingsViewController"];
-    for (NSString *n in cands) WMHookSettingsClass(n);
+#ifdef WM_SAFE_MODE
+    WMLog(@"SAFE MODE: 不 hook 任何微信类（只保留悬浮球 + 面板 + 隐私防护）");
+    return;
+#else
+    if (!WMFeatureOn(@"entryHook")) { WMLog(@"entry hook disabled by user"); return; }
+
+    NSMutableArray *targets = [NSMutableArray array];
+    NSString *entry = [WMReadConf()[@"entryClass"] description];
+    if ([entry isKindOfClass:[NSString class]] && entry.length) [targets addObject:entry];
+
+    for (NSString *n in @[@"SettingViewController", @"NewSettingViewController",
+                          @"MoreViewController", @"UIMoreViewController",
+                          @"WCSettingsViewController"])
+        if (![targets containsObject:n]) [targets addObject:n];
+
+    for (NSString *n in targets) WMHookSettingsClass(n);
+    WMLog(@"hook targets = %@", targets);
+#endif
 }
 
 // ============================================================
@@ -1002,7 +1138,10 @@ if (!nameHit) continue;
         if (![ordered containsObject:h]) [ordered addObject:h];
 
     for (NSString *n in ordered) {
-        WMHookSettingsClass(n);
+        // 【重构】这里**只收集、不 hook**。
+        // 上一版把扫描到的 197 个类全部 hook 了一遍 —— 这是「点『我』白屏闪退」
+        // 的直接原因：任何一类转发出错，微信页面就废了。
+        // 现在这些类名只用于诊断展示和「建议入口页」，hook 只针对白名单。
         if (![g_foundClasses containsObject:n]) [g_foundClasses addObject:n];
     }
     WMLog(@"scan#%d: %d classes, strong=%lu weak=%lu, hooked=%@",
@@ -1062,6 +1201,9 @@ static void WMOpenPanel(void) {
     UIViewController *top = WMTopViewController();
     if (!top) { WMLog(@"open panel: no top vc"); return; }
     @try {
+        // 记录「打开面板时所在的页面」—— 用户在「我」页点悬浮球时，
+        // 这里记下的就是「我」页的真实类名，面板里可以一键设为入口页。
+        g_lastPageClass = NSStringFromClass([top class]);
         WMSettingsController *c = [[WMSettingsController alloc] init];
         UINavigationController *nav = top.navigationController;
         if (nav) {
@@ -1071,7 +1213,7 @@ static void WMOpenPanel(void) {
             n.modalPresentationStyle = UIModalPresentationFullScreen;
             [top presentViewController:n animated:YES completion:nil];
         }
-        WMLog(@"panel opened on %@", NSStringFromClass([top class]));
+        WMLog(@"panel opened on %@", g_lastPageClass);
     } @catch (NSException *e) {
         WMLog(@"open panel fail: %@", e.reason);
     }
@@ -1199,11 +1341,14 @@ static void WMShowDiagnosticAttempt(int depth) {
     NSString *msg = [NSString stringWithFormat:
         @"✅ 已成功注入微信\n\n"
         @"微信版本：%@\n"
-        @"识别到的设置页类：%@\n"
+        @"当前页面类名：%@\n"
+        @"已 hook 的类：%@\n"
         @"已拦截后台请求：%lu 次\n\n"
-        @"若微信「我 → 设置」底部还没出现「整合插件」，"
-        @"点下面的按钮可直接打开功能面板。",
-        ver, cls, (unsigned long)g_blockedCount];
+        @"若设置页还没出现「整合插件」入口：\n"
+        @"打开右下角「插件」面板 → 「把当前页面设为入口页」→ 重启微信。",
+        ver, (g_lastPageClass.length ? g_lastPageClass : @"（未知）"),
+        (g_hookedClasses.count ? [[g_hookedClasses allObjects] componentsJoinedByString:@", "] : @"（无）"),
+        (unsigned long)g_blockedCount];
 
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"整合插件已加载"
                                                                message:msg

@@ -12,6 +12,11 @@
 # 用法：./build_linux.sh [SDK路径]
 #   若省略 SDK 路径，则自动从 /tmp/sdks-master 与 ~/sdks 等常见位置查找，
 #   找不到时自动从 theos/sdks 下载 iPhoneOS16.5.sdk
+#
+# 用法：MODE=safe ./build_linux.sh
+#   MODE=safe 额外产出 WeChatMerged_safe.dylib —— **完全不 hook 任何微信类**，
+#   只保留悬浮球 + 设置面板 + 隐私防护。若完整版在你的微信上导致闪退，
+#   就改用这个安全版（绝不会崩）。
 # ============================================================
 set -euo pipefail
 
@@ -20,6 +25,7 @@ cd "$SRC_DIR"
 
 MIN_IOS="${MIN_IOS:-12.0}"
 SDK_VER="${SDK_VER:-16.5}"
+MODE="${MODE:-normal}"
 OUT="WeChatMerged.dylib"
 INSTALL_NAME="/usr/lib/WeChatMerged.dylib"
 
@@ -75,46 +81,65 @@ fi
 log "SDK         = $SDK"
 
 # ----------------------------------------------------------
-# 3. 编译（严格警告，与云端 CI 保持一致）
+# 3~4. 编译 / 链接 / 签名（可产出多个变体）
 # ----------------------------------------------------------
-log "编译 Tweak.m ..."
-"$CLANG" -x objective-c -isysroot "$SDK" -target "arm64-apple-ios${MIN_IOS}" \
-  -fobjc-arc -fobjc-runtime=ios-12.0 \
-  -Wall -Wextra -Werror \
-  -Wno-unused-parameter -Wno-deprecated-declarations \
-  -Wno-objc-missing-property-synthesis -Wno-nullability-completeness \
-  -c -o Tweak.o Tweak.m
+build_one() {
+  local out="$1" install_name="$2" defs="${3:-}"
+  local cflags=""
+  [ -n "$defs" ] && cflags="$defs"
 
-# __isPlatformVersionAtLeast 桩（Xcode 由 libcompiler_rt 提供，Linux 需自建）
-if [ ! -f avail_stub.c ]; then
-  cat > avail_stub.c <<'EOF'
+  log "编译 Tweak.m -> $out ${cflags:-（完整版）}"
+  "$CLANG" -x objective-c -isysroot "$SDK" -target "arm64-apple-ios${MIN_IOS}" \
+    -fobjc-arc -fobjc-runtime=ios-12.0 \
+    $cflags \
+    -Wall -Wextra -Werror \
+    -Wno-unused-parameter -Wno-deprecated-declarations \
+    -Wno-objc-missing-property-synthesis -Wno-nullability-completeness \
+    -c -o Tweak.o Tweak.m
+
+  # __isPlatformVersionAtLeast 桩（Xcode 由 libcompiler_rt 提供，Linux 需自建）
+  if [ ! -f avail_stub.c ]; then
+    cat > avail_stub.c <<'EOF'
 int __isPlatformVersionAtLeast(int a, int b, int c) { return 1; }
 EOF
-fi
-"$CLANG" -target "arm64-apple-ios${MIN_IOS}" -isysroot "$SDK" -c -o avail_stub.o avail_stub.c
+  fi
+  "$CLANG" -target "arm64-apple-ios${MIN_IOS}" -isysroot "$SDK" -c -o avail_stub.o avail_stub.c
 
-# ----------------------------------------------------------
-# 4. 链接 + ad-hoc 签名
-# ----------------------------------------------------------
-log "链接并 ad-hoc 签名 ..."
-"$LD64" -dylib -arch arm64 -platform_version ios "$MIN_IOS" "$SDK_VER" \
-  -adhoc_codesign -install_name "$INSTALL_NAME" \
-  -o "$OUT" Tweak.o avail_stub.o \
-  -L"$SDK/usr/lib" -lSystem -lobjc \
-  -framework UIKit -framework Foundation -framework AdSupport \
-  -F"$SDK/System/Library/Frameworks"
+  log "链接并 ad-hoc 签名 -> $out"
+  "$LD64" -dylib -arch arm64 -platform_version ios "$MIN_IOS" "$SDK_VER" \
+    -adhoc_codesign -install_name "$install_name" \
+    -o "$out" Tweak.o avail_stub.o \
+    -L"$SDK/usr/lib" -lSystem -lobjc \
+    -framework UIKit -framework Foundation -framework AdSupport \
+    -F"$SDK/System/Library/Frameworks"
+}
 
 # ----------------------------------------------------------
 # 5. 校验（关键：绝不能出现 Substrate 依赖）
 # ----------------------------------------------------------
-log "校验产物 ..."
-if "$LLVM_NM" -u "$OUT" | grep -iE "MSHook|substrate|ellekit"; then
-  echo "!!! 致命错误：产物依赖 Substrate，TrollFools 下会闪退" >&2
-  exit 1
+verify_one() {
+  local out="$1"
+  if "$LLVM_NM" -u "$out" | grep -iE "MSHook|substrate|ellekit"; then
+    echo "!!! 致命错误：$out 依赖 Substrate，TrollFools 下会闪退" >&2
+    exit 1
+  fi
+  echo "  [OK] $out 零 Substrate 依赖"
+  echo "       minos/sdk：$("$LLVM_OBJDUMP" -p "$out" | grep -E 'minos|sdk' | tr '\n' ' ')"
+  echo "       构造函数：$("$LLVM_OBJDUMP" --macho --section=__DATA,__mod_init_func "$out" | tail -1)"
+  ls -la "$out"
+}
+
+if [ "$MODE" = "safe" ]; then
+  build_one "WeChatMerged_safe.dylib" "/usr/lib/WeChatMerged_safe.dylib" "-DWM_SAFE_MODE"
+  verify_one "WeChatMerged_safe.dylib"
+  log "完成：$SRC_DIR/WeChatMerged_safe.dylib（安全版 · 不 hook 任何微信类）"
+else
+  # 默认：两个版本都产出 —— 完整版（可插设置页入口）+ 安全版（绝不崩）
+  build_one "WeChatMerged.dylib" "/usr/lib/WeChatMerged.dylib" ""
+  verify_one "WeChatMerged.dylib"
+  build_one "WeChatMerged_safe.dylib" "/usr/lib/WeChatMerged_safe.dylib" "-DWM_SAFE_MODE"
+  verify_one "WeChatMerged_safe.dylib"
+  log "完成："
+  log "  $SRC_DIR/WeChatMerged.dylib       （完整版：可插设置页入口）"
+  log "  $SRC_DIR/WeChatMerged_safe.dylib  （安全版：完全不 hook 微信类，绝不会崩）"
 fi
-echo "  [OK] 零 Substrate 依赖"
-echo "  [OK] 未定义符号：$("$LLVM_NM" -u "$OUT" | tr '\n' ' ')"
-echo "  [OK] minos/sdk：$("$LLVM_OBJDUMP" -p "$OUT" | grep -E 'minos|sdk' | tr '\n' ' ')"
-echo "  [OK] 构造函数：$("$LLVM_OBJDUMP" --macho --section=__DATA,__mod_init_func "$OUT" | tail -1)"
-ls -la "$OUT"
-log "完成：$SRC_DIR/$OUT"

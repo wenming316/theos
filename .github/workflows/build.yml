@@ -6,15 +6,8 @@ on:
     branches: [ main, master ]
 
 jobs:
-  # ============================================================
-  # 路线 A：Ubuntu 交叉编译（推荐 · 默认路径）
-  #   不依赖 macOS runner，避开排队/配额取消。
-  #   用 clang + ld64.lld + theos/sdks 的 iOS SDK，
-  #   lld 支持 -adhoc_codesign（arm64 默认开），直接产出带签名 dylib。
-  #   与本地脚本 build_linux.sh 完全同源，避免两边行为漂移。
-  # ============================================================
-  build-linux:
-    name: Ubuntu 交叉编译（不排队）
+  build:
+    name: 在 Ubuntu 上交叉编译（不排队，产出完整版 + 安全版）
     runs-on: ubuntu-24.04
     steps:
       - name: 检出代码
@@ -23,101 +16,33 @@ jobs:
       - name: 安装工具链
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm curl xz-utils
+          sudo apt-get install -y clang lld llvm curl xz-utils tar
 
-      - name: 下载 iOS SDK
+      - name: 交叉编译（clang + ld64.lld，产出两个版本）
+        run: ./build_linux.sh
+
+      - name: 校验产物（架构 / 零 substrate / 签名逐页哈希）
         run: |
           set -e
-          mkdir -p sdks
-          curl -sL "https://github.com/theos/sdks/archive/refs/heads/master.tar.gz" -o sdks/sdk.tar.gz
-          tar -xzf sdks/sdk.tar.gz -C sdks
-          mv "sdks/sdks-master/iPhoneOS16.5.sdk" sdks/
-          rm -rf sdks/sdks-master sdks/sdk.tar.gz
-          ls -d sdks/*.sdk
+          ./verify_dylib.sh WeChatMerged.dylib
+          echo
+          ./verify_dylib.sh WeChatMerged_safe.dylib
 
-      - name: 编译 + ad-hoc 签名
+      - name: 校验安全版确实不含任何微信类 hook 代码
         run: |
           set -e
-          chmod +x build_linux.sh
-          ./build_linux.sh "$(pwd)/sdks/iPhoneOS16.5.sdk"
-
-      - name: 深度校验
-        run: |
-          set -e
-          D="WeChatMerged.dylib"
-          test -f "$D" || { echo ">>> 产物不存在"; exit 1; }
-          echo "--- 架构 ---"; file "$D"
-          echo "--- Substrate 依赖检查（必须为空）---"
-          if nm -u "$D" 2>/dev/null | grep -iE "MSHook|substrate|ellekit" \
-             || llvm-nm -u "$D" 2>/dev/null | grep -iE "MSHook|substrate|ellekit" \
-             || nm -u "$D" 2>/dev/null | grep -iE "MSHook|substrate|ellekit"; then
-            echo ">>> 致命错误：依赖 Substrate，TrollFools 下会闪退"; exit 1
+          if nm WeChatMerged_safe.dylib | grep -iE "WMHookSettingsClass|WMViewDidLoad|WMViewWillAppear|WMAddFunctionSection"; then
+            echo ">>> 安全版不应包含微信类 hook 代码"
+            exit 1
           else
-            echo "OK: 零 Substrate 依赖"
+            echo "OK: 安全版不含任何微信类 hook 代码"
           fi
-          echo "--- 链接库 ---"; ldd "$D" 2>/dev/null || true
-          echo "--- 构造函数 ---"
-          llvm-objdump --macho --section=__DATA,__mod_init_func "$D" | tail -2 || \
-            objdump --macho --section=__DATA,__mod_init_func "$D" | tail -2
-          echo "--- 签名段 ---"
-          llvm-objdump --macho --private-headers "$D" | grep -A3 LC_CODE_SIGNATURE || \
-            objdump --macho --private-headers "$D" | grep -A3 LC_CODE_SIGNATURE
 
       - name: 上传 dylib
         uses: actions/upload-artifact@v4
         with:
           name: WeChatMerged-dylib
-          path: WeChatMerged.dylib
-          if-no-files-found: error
-
-  # ============================================================
-  # 路线 B：macOS + Theos（权威编译，产物与越狱生态一致）
-  #   macOS runner 配额紧张时会排队或被取消，故不作为默认路径。
-  # ============================================================
-  build-macos:
-    name: macOS + Theos 编译（权威，需排队）
-    runs-on: macos-15
-    steps:
-      - name: 检出代码
-        uses: actions/checkout@v4
-
-      - name: 安装 Theos 与 iOS SDK
-        uses: Randomblock1/theos-action@v1
-        with:
-          theos-src: 'https://github.com/theos/theos'
-          theos-sdks: 'https://github.com/theos/sdks'
-          theos-sdks-branch: 'master'
-
-      - name: 编译 tweak
-        run: |
-          set -e
-          make clean
-          make
-          ls -la ".theos/obj/debug/"
-          file ".theos/obj/debug/WeChatMerged.dylib"
-
-      - name: 校验产物（必须无 Substrate 依赖）
-        run: |
-          set -e
-          D=".theos/obj/debug/WeChatMerged.dylib"
-          test -f "$D" || { echo ">>> 产物不存在"; exit 1; }
-          lipo -info "$D"
-          if nm -u "$D" | grep -iE "MSHook|substrate|ellekit"; then
-            echo ">>> 致命错误：依赖 Substrate，TrollFools 下会闪退"; exit 1
-          else
-            echo "OK: 无 Substrate 依赖"
-          fi
-          otool -L "$D"
-
-      - name: 整理产物
-        run: |
-          set -e
-          mkdir -p artifacts
-          cp ".theos/obj/debug/WeChatMerged.dylib" artifacts/WeChatMerged.dylib
-
-      - name: 上传 dylib
-        uses: actions/upload-artifact@v4
-        with:
-          name: WeChatMerged-dylib-macos
-          path: artifacts/WeChatMerged.dylib
+          path: |
+            WeChatMerged.dylib
+            WeChatMerged_safe.dylib
           if-no-files-found: error
