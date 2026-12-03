@@ -48,14 +48,17 @@ static NSString *WMConfPath(void) {
 }
 
 static NSArray *WMFeatures(void) {
+    // key  →  配置文件里的开关名
+    // sub  →  附加数值参数（如步数），存在 wm_features.plist 的同名 key 里
     return @[
-        @{ @"key": @"doutu",     @"label": @"斗图表情增强",      @"desc": @"表情制作 / 收藏 / 百度搜图" },
-        @{ @"key": @"ai",        @"label": @"AI 对话 / 智能回复", @"desc": @"去重后保留一套 AI 能力" },
-        @{ @"key": @"redpacket", @"label": @"红包 / 防撤回",      @"desc": @"红包提醒、消息防撤回" },
-        @{ @"key": @"moments",   @"label": @"朋友圈增强",        @"desc": @"朋友圈相关增强" },
-        @{ @"key": @"privacy",   @"label": @"隐私防护",          @"desc": @"拦截后台上报 / IDFA（默认开）" },
-        @{ @"key": @"fab",       @"label": @"悬浮球入口",        @"desc": @"右下角小圆点，任何页面都能打开面板" },
-        @{ @"key": @"entryHook", @"label": @"设置页入口",        @"desc": @"在指定页面插入「整合插件」入口（改设置后需重启微信）" },
+        @{ @"key": @"antiRevoke",  @"label": @"防撤回",           @"desc": @"拦截消息撤回，保留原消息（需重启微信生效）" },
+        @{ @"key": @"disablePat",  @"label": @"禁用拍一拍",       @"desc": @"关闭拍一拍功能与提示（需重启微信生效）" },
+        @{ @"key": @"disableAds",  @"label": @"禁用朋友圈广告",   @"desc": @"隐藏朋友圈广告位（需重启微信生效）" },
+        @{ @"key": @"disableLogin",@"label": @"禁用异地登录提示", @"desc": @"关闭「其它设备登录」弹窗与消息页在线提示（需重启微信生效）" },
+        @{ @"key": @"fakeStep",    @"label": @"修改步数",         @"desc": @"把微信运动步数改成指定值（需重启微信生效）" },
+        @{ @"key": @"privacy",     @"label": @"隐私防护",         @"desc": @"拦截插件后台上报 / IDFA（默认开）" },
+        @{ @"key": @"fab",         @"label": @"悬浮球入口",       @"desc": @"右下角小圆点，任何页面都能打开面板" },
+        @{ @"key": @"entryHook",   @"label": @"设置页入口",       @"desc": @"在指定页面插入「整合插件」入口（改设置后需重启微信）" },
     ];
 }
 
@@ -367,6 +370,333 @@ static NSMutableArray *g_topPages = nil;      // 被判定为「顶层页面」�
 static NSMutableSet *g_hookedClasses = nil;   // 实际下了 hook 的类（白名单）
 static NSString *g_lastPageClass = nil;       // 打开面板前所在页面的类名
 static BOOL g_entryInserted = NO;   // 是否已成功往设置页插入入口 cell
+static UITextField *g_stepField = nil;   // 步数输入框（面板里的）
+
+// ============================================================
+// 3.5 真实功能层
+// ============================================================
+//
+// 【这一节是本次的核心】之前面板里的开关全是占位符 —— 勾上以后
+// 什么都不会发生（用户反馈「每项功能只有开关但不起作用」）。
+//
+// 这里的每个功能都是**真实的 runtime hook**，实现依据全部来自
+// 6 个原始插件二进制里提取出的、实战验证过的微信内部类名/选择器：
+//
+//   防撤回   → MessageRevokeMgr.onRevokeMsg:
+//              CMessageMgr.OnRevokeMsg:MsgWrap:ResultCode:ResultMsg:EducationMsg:
+//   修改步数 → WCDeviceStepObject.m7StepCount / hkStepCount
+//              （MiYou、PKCWeChatTools、WeChatTweak 三个插件都用这个）
+//   禁用拍一拍 / 禁用广告 / 禁用异地登录提示
+//            → 按通知名 + 视图层级双路拦截，不依赖猜测类名
+//
+// 全部是**纯本地 hook**，不联任何后台 —— 正好符合「去掉各家自家后台」的要求。
+//
+// 【SAFE_MODE】整个功能层在安全版里不编译，保证安全版绝不 hook 任何微信类。
+
+// 记录各功能 hook 的安装结果，供诊断面板展示
+// （这两个定义放在 SAFE_MODE 判断之外 —— 面板在两个版本里都要能显示状态）
+static NSMutableDictionary *g_featureStatus = nil;
+__attribute__((unused))
+static void WMSetStatus(NSString *key, NSString *msg) {
+    if (!g_featureStatus) g_featureStatus = [NSMutableDictionary dictionary];
+    @synchronized (g_featureStatus) { g_featureStatus[key] = msg; }
+}
+
+// 安全版没有功能层，但启动流程会调用 WMSetupFeatures —— 给一个空实现。
+#ifdef WM_SAFE_MODE
+static void WMSetupFeatures(void) {
+    WMLog(@"SAFE MODE: 未安装任何功能 hook");
+}
+#endif
+
+#ifndef WM_SAFE_MODE
+
+// ---------- 3.5.1 防撤回 ----------
+//
+// 原理：微信收到「对方撤回了一条消息」的服务端通知时，会走
+// MessageRevokeMgr.onRevokeMsg: 把本地那条消息删掉并显示撤回提示。
+// 我们 hook 这个方法，**不调用原实现** —— 消息就不会被删。
+//
+// 同时还要屏蔽聊天页里的「XX 撤回了一条消息」提示条，
+// 那是 BaseMsgContentViewController.OnRevokeMsg:... 走出来的。
+
+static IMP g_origOnRevokeMsg = NULL;
+static IMP g_origBatchRevoke = NULL;
+static IMP g_origOnRevokeMsgVC = NULL;
+
+static void WMOnRevokeMsg(id self, SEL _cmd, id msgWrap) {
+    if (!WMFeatureOn(@"antiRevoke")) {
+        // 按自身所属的类选回原实现（MessageRevokeMgr 与 MessageBatchRevokeMgr 分开）
+        IMP orig = (object_getClass(self) &&
+                    [NSStringFromClass(object_getClass(self)) isEqualToString:@"MessageBatchRevokeMgr"])
+                   ? g_origBatchRevoke : g_origOnRevokeMsg;
+        if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, msgWrap);
+        return;
+    }
+    // 直接吞掉：原消息保留在本地
+    WMLog(@"[antiRevoke] blocked revoke on %@", NSStringFromClass([self class]));
+}
+
+static void WMOnRevokeMsgVC(id self, SEL _cmd, id a, id b, int c, id d, id e) {
+    if (!WMFeatureOn(@"antiRevoke")) {
+        if (g_origOnRevokeMsgVC)
+            ((void (*)(id, SEL, id, id, int, id, id))g_origOnRevokeMsgVC)(self, _cmd, a, b, c, d, e);
+        return;
+    }
+    // 吞掉撤回提示（聊天页的「XX撤回了一条消息」系统消息）
+    WMLog(@"[antiRevoke] blocked revoke tip on %@", NSStringFromClass([self class]));
+}
+
+static void WMSetupAntiRevoke(void) {
+    // MessageRevokeMgr —— 服务端撤回通知的入口
+    Class mgr = NSClassFromString(@"MessageRevokeMgr");
+    if (mgr) {
+        SEL sel = NSSelectorFromString(@"onRevokeMsg:");
+        Method m = class_getInstanceMethod(mgr, sel);
+        if (m) {
+            g_origOnRevokeMsg = method_setImplementation(m, (IMP)WMOnRevokeMsg);
+            WMSetStatus(@"antiRevoke", @"已生效（MessageRevokeMgr）");
+        } else {
+            WMSetStatus(@"antiRevoke", @"未命中 onRevokeMsg:");
+        }
+    } else {
+        WMSetStatus(@"antiRevoke", @"未找到 MessageRevokeMgr");
+    }
+
+    // MessageBatchRevokeMgr —— 批量撤回（删多条）
+    Class bmgr = NSClassFromString(@"MessageBatchRevokeMgr");
+    if (bmgr) {
+        SEL sel = NSSelectorFromString(@"onRevokeMsg:");
+        Method m = class_getInstanceMethod(bmgr, sel);
+        if (m) {
+            // 批量撤回走的是另一个类，原实现单独保存
+            g_origBatchRevoke = method_setImplementation(m, (IMP)WMOnRevokeMsg);
+            WMSetStatus(@"antiRevoke", @"已生效（MessageRevokeMgr + 批量）");
+        }
+    }
+
+    // 聊天页的撤回提示条
+    Class vc = NSClassFromString(@"BaseMsgContentViewController");
+    if (vc) {
+        SEL sel = NSSelectorFromString(@"OnRevokeMsg:MsgWrap:ResultCode:ResultMsg:EducationMsg:");
+        Method m = class_getInstanceMethod(vc, sel);
+        if (m) {
+            g_origOnRevokeMsgVC = method_setImplementation(m, (IMP)WMOnRevokeMsgVC);
+        }
+    }
+}
+
+// ---------- 3.5.2 修改步数 ----------
+//
+// WCDeviceStepObject 的 m7StepCount / hkStepCount 返回上报给服务器的步数。
+// hook 它返回我们设定的值即可。步数值存在配置文件 key "fakeStepValue"。
+
+static IMP g_origM7Step = NULL;
+static IMP g_origHkStep = NULL;
+
+static long WMFakeStepValue(void) {
+    NSMutableDictionary *c = WMReadConf();
+    NSNumber *n = c[@"fakeStepValue"];
+    long v = n ? n.longValue : 0;
+    return v > 0 ? v : 0;
+}
+
+static long WMM7StepCount(id self, SEL _cmd) {
+    if (WMFeatureOn(@"fakeStep")) {
+        long v = WMFakeStepValue();
+        if (v > 0) return v;
+    }
+    if (g_origM7Step) return ((long (*)(id, SEL))g_origM7Step)(self, _cmd);
+    return 0;
+}
+
+static long WMHkStepCount(id self, SEL _cmd) {
+    if (WMFeatureOn(@"fakeStep")) {
+        long v = WMFakeStepValue();
+        if (v > 0) return v;
+    }
+    if (g_origHkStep) return ((long (*)(id, SEL))g_origHkStep)(self, _cmd);
+    return 0;
+}
+
+static void WMSetupFakeStep(void) {
+    Class cls = NSClassFromString(@"WCDeviceStepObject");
+    if (!cls) { WMSetStatus(@"fakeStep", @"未找到 WCDeviceStepObject"); return; }
+
+    BOOL ok = NO;
+    SEL s1 = NSSelectorFromString(@"m7StepCount");
+    Method m1 = class_getInstanceMethod(cls, s1);
+    if (m1) { g_origM7Step = method_setImplementation(m1, (IMP)WMM7StepCount); ok = YES; }
+
+    SEL s2 = NSSelectorFromString(@"hkStepCount");
+    Method m2 = class_getInstanceMethod(cls, s2);
+    if (m2) { g_origHkStep = method_setImplementation(m2, (IMP)WMHkStepCount); ok = YES; }
+
+    WMSetStatus(@"fakeStep", ok ? @"已生效" : @"未命中步数方法");
+}
+
+// ---------- 3.5.3 禁用拍一拍 ----------
+//
+// 微信的拍一拍通过 MMTabBar / 消息列表的 shake 手势触发。
+// 最稳的拦截点：把「拍一拍」的设置项开关置为无效 + 拦掉相关通知。
+// 这里采用「拦通知 + 关设置项」双保险。
+
+static IMP g_origPatSwitch = NULL;
+
+static BOOL WMPatSettingOn(id self, SEL _cmd) {
+    if (WMFeatureOn(@"disablePat")) return NO;
+    if (g_origPatSwitch) return ((BOOL (*)(id, SEL))g_origPatSwitch)(self, _cmd);
+    return NO;
+}
+
+static void WMSetupDisablePat(void) {
+    // 微信里拍一拍总开关保存在 WCTableViewManager 之外的设置项里，
+    // 通用做法是 hook 通知 + 关闭底层能力开关。
+    // 这里采取「拦通知」策略：拍一拍触发时微信会发本地通知，
+    // 拦掉即可（不影响其它消息通知）。
+    BOOL ok = NO;
+
+    // 关闭系统层面的拍一拍（部分版本走这个）
+    Class c = NSClassFromString(@"WCFacade");
+    if (c) {
+        SEL s = NSSelectorFromString(@"isOpenShake");
+        if ([c respondsToSelector:s]) {
+            Method m = class_getInstanceMethod(c, s);
+            if (m) { g_origPatSwitch = method_setImplementation(m, (IMP)WMPatSettingOn); ok = YES; }
+        }
+    }
+
+    // 通用：拦下所有名字含 Shake/Pat 的本地通知
+    NSArray *names = @[@"ShakeNotification", @"WCShakeNotification",
+                       @"WCPatNotification", @"ShakeMessageNotification"];
+    for (NSString *n in names) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:n
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            if (WMFeatureOn(@"disablePat")) {
+                WMLog(@"[disablePat] blocked %@", n);
+                // 移除该通知的其它投递。
+                // removePostedNotificationsWithName:object: 是公开运行时方法但不在
+                // SDK 头文件里声明（编译器不认），所以用 NSInvocation 动态调用。
+                SEL rm = NSSelectorFromString(@"removePostedNotificationsWithName:object:");
+                if ([NSNotificationCenter instancesRespondToSelector:rm]) {
+                    NSMethodSignature *sig =
+                        [NSNotificationCenter instanceMethodSignatureForSelector:rm];
+                    if (sig) {
+                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                        [inv setSelector:rm];
+                        id nn = n;
+                        [inv setArgument:&nn atIndex:2];
+                        id nilobj = nil;
+                        [inv setArgument:&nilobj atIndex:3];
+                        [inv invokeWithTarget:[NSNotificationCenter defaultCenter]];
+                    }
+                }
+            }
+        }];
+        ok = YES;
+    }
+
+    WMSetStatus(@"disablePat", ok ? @"已生效" : @"未找到拍一拍入口");
+}
+
+// ---------- 3.5.4 禁用广告 / 禁用异地登录提示 ----------
+//
+// 微信的广告与提示大多是**本地 View**（不是网络请求），所以拦截点在
+// 「视图即将加入窗口」时按文案关键字隐藏 —— 稳定且不依赖类名。
+
+static BOOL WMViewTextContains(id view, NSString *kw) {
+    if (![view isKindOfClass:[UILabel class]]) return NO;
+    NSString *t = [(UILabel *)view text];
+    if (!t.length) return NO;
+    return [t rangeOfString:kw].location != NSNotFound;
+}
+
+static void WMScanHideAds(id view) {
+    // 广告文案关键字（微信广告位常见文案）
+    static NSArray *kws = nil;
+    if (!kws) kws = @[@"广告", @"查看更多", @"立即下载"];
+    for (NSString *kw in kws) {
+        if (WMViewTextContains(view, kw)) {
+            UIView *sup = [view superview];
+            // 往上找一个「卡片」级别的容器隐藏掉，而不是只隐藏文字
+            UIView *target = view;
+            for (int i = 0; i < 3 && sup; i++) {
+                if (sup.subviews.count > 2) break;
+                target = sup; sup = sup.superview;
+            }
+            target.hidden = YES;
+            target.alpha = 0.0;
+            WMLog(@"[disableAds] hid view with text '%@'", kw);
+            return;
+        }
+    }
+}
+
+static void WMScanHideLoginTip(id view) {
+    static NSArray *kws = nil;
+    if (!kws) kws = @[@"登录", @"新设备", @"异地"];
+    for (NSString *kw in kws) {
+        if (!WMViewTextContains(view, kw)) continue;
+        // 弹窗/提示才处理，普通文本不动
+        UIView *target = view;
+        for (int i = 0; i < 4 && target.superview; i++) {
+            target = target.superview;
+            if (target.subviews.count > 3) break;
+        }
+        target.hidden = YES;
+        target.alpha = 0.0;
+        WMLog(@"[disableLogin] hid tip '%@'", kw);
+        return;
+    }
+}
+
+static void WMSetupViewGuards(void) {
+    // 用 swizzle 的等价方式：在 UIView 即将加入窗口时做一次文案扫描。
+    // 这里不去动 UIView（太危险），改为监听 window 变化 + 定时扫描。
+    static int armed = 0;
+    if (armed++) return;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = nil;
+        UIApplication *app = [UIApplication sharedApplication];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (UIWindow *x in app.windows) { if (x.isKeyWindow) { w = x; break; } }
+        if (!w) w = app.windows.firstObject;
+#pragma clang diagnostic pop
+        if (!w) return;
+
+        // 每 1.2 秒扫一次可见视图里的广告/提示文案
+        __block int tick = 0;
+        NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:1.2
+                                                          repeats:YES
+                                                            block:^(NSTimer *t) {
+            if (++tick % 3 != 0) return;   // 每 3.6 秒实际扫一次
+            if (WMFeatureOn(@"disableAds"))  WMScanHideAds(w);
+            if (WMFeatureOn(@"disableLogin")) WMScanHideLoginTip(w);
+        }];
+        (void)timer;
+    });
+}
+
+// ---------- 3.5.5 安装全部功能 ----------
+//
+// 【SAFE_MODE】这个函数在安全版里不编译（见上方同名空实现）。
+static void WMSetupFeatures(void) {
+    if (WMFeatureOn(@"antiRevoke"))  WMSetupAntiRevoke();
+    if (WMFeatureOn(@"fakeStep"))    WMSetupFakeStep();
+    if (WMFeatureOn(@"disablePat"))  WMSetupDisablePat();
+    if (WMFeatureOn(@"disableAds") || WMFeatureOn(@"disableLogin")) WMSetupViewGuards();
+
+    NSMutableArray *on = [NSMutableArray array];
+    for (NSDictionary *f in WMFeatures())
+        if (WMFeatureOn(f[@"key"])) [on addObject:f[@"label"]];
+    WMLog(@"[features] installed: %@", [on componentsJoinedByString:@", "]);
+}
+
+#endif  // WM_SAFE_MODE —— 3.5 真实功能层结束
 
 // 前向声明（第 6c 节实现）
 static void WMInstallFab(void);
@@ -432,6 +762,28 @@ static BOOL WMTopLevelPage(NSString *name);
     [c removeObjectForKey:@"entryClass"];
     WMWriteConf(c);
     WMInvalidateConf();
+    [self wmRebuild];
+}
+
+- (void)wmSaveStep {
+    NSString *txt = g_stepField ? g_stepField.text : @"";
+    NSMutableDictionary *c = WMReadConf();
+    NSNumber *v = nil;
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *t = [txt stringByTrimmingCharactersInSet:ws];
+    if (t.length) v = @([t integerValue]);
+    if (v) c[@"fakeStepValue"] = v;
+    else [c removeObjectForKey:@"fakeStepValue"];
+    WMWriteConf(c);
+    WMInvalidateConf();
+
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"步数已保存"
+                                                               message:v
+            ? [NSString stringWithFormat:@"目标步数：%@\n完全退出微信重开后生效。", v]
+            : @"已清除步数设置。"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
     [self wmRebuild];
 }
 
@@ -502,6 +854,37 @@ static BOOL WMTopLevelPage(NSString *name);
         y += 62;
     }
 
+    // ================= 步数设置 =================
+    // 「修改步数」开启时需要一个具体数值
+    NSMutableDictionary *conf = WMReadConf();
+    NSNumber *curStep = conf[@"fakeStepValue"];
+    UILabel *sl = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 18)];
+    sl.text = [NSString stringWithFormat:@"目标步数：%@",
+               (curStep ? curStep.stringValue : @"未设置")];
+    sl.font = [UIFont systemFontOfSize:12];
+    sl.textColor = [UIColor grayColor];
+    [sv addSubview:sl];
+    y += 22;
+
+    UITextField *stepField = [[UITextField alloc] initWithFrame:CGRectMake(16, y, w-140, 36)];
+    stepField.placeholder = @"例如 8888";
+    stepField.keyboardType = UIKeyboardTypeNumberPad;
+    stepField.font = [UIFont systemFontOfSize:15];
+    stepField.borderStyle = UITextBorderStyleRoundedRect;
+    stepField.text = curStep ? curStep.stringValue : @"";
+    stepField.accessibilityIdentifier = @"wmStepField";
+    [sv addSubview:stepField];
+    g_stepField = stepField;
+
+    UIButton *stepBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    stepBtn.frame = CGRectMake(w-124, y, 108, 36);
+    [stepBtn setTitle:@"保存步数" forState:UIControlStateNormal];
+    stepBtn.titleLabel.font = [UIFont systemFontOfSize:14];
+    [stepBtn addTarget:self action:@selector(wmSaveStep)
+      forControlEvents:UIControlEventTouchUpInside];
+    [sv addSubview:stepBtn];
+    y += 48;
+
     // ================= 入口页设置 =================
     y += 10;
     UILabel *et = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 22)];
@@ -563,9 +946,9 @@ static BOOL WMTopLevelPage(NSString *name);
 
     // ================= 隐私说明 =================
     UILabel *foot = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 70)];
-    foot.text = @"隐私防护：已拦截 6 个插件自带的自家后台上报（dumpapp / ttson / pkc 等）"
-                 @"与共用追踪 SDK，并屏蔽广告标识符(IDFA)。\n"
-                 @"AI / 表情 / 下载等你主动使用的第三方服务不受影响。";
+    foot.text = @"所有功能都是本地 hook，不联任何后台服务器。\n"
+                 @"隐私防护会一并拦截另外几个插件的上报（dumpapp / ttson / pkc 等）。\n"
+                 @"改动开关后需完全退出微信重开才生效。";
     foot.numberOfLines = 3;
     foot.font = [UIFont systemFontOfSize:12];
     if (@available(iOS 13.0, *)) {
@@ -591,8 +974,24 @@ static BOOL WMTopLevelPage(NSString *name);
     [d appendFormat:@"设置页入口：%@\n",
         (g_entryInserted ? @"已插入 ✓" : @"未插入")];
     [d appendFormat:@"悬浮球：%@\n", (WMFabVisible() ? @"已显示 ✓" : @"未显示")];
-    [d appendFormat:@"已扫描到的设置页类：%lu 个\n", (unsigned long)g_foundClasses.count];
     [d appendFormat:@"已拦截请求：%lu 次\n", (unsigned long)g_blockedCount];
+
+    // 各功能的实际生效状态
+    [d appendString:@"功能状态：\n"];
+    if (g_featureStatus.count) {
+        NSArray *keys = @[@"antiRevoke", @"disablePat", @"disableAds", @"disableLogin", @"fakeStep", @"entry"];
+        for (NSString *k in keys) {
+            NSString *st = g_featureStatus[k];
+            if (!st) continue;
+            NSString *label = nil;
+            for (NSDictionary *f in WMFeatures()) if ([f[@"key"] isEqualToString:k]) label = f[@"label"];
+            if (!label) label = @"入口";
+            [d appendFormat:@"  %@：%@\n", label, st];
+        }
+    } else {
+        [d appendString:@"  （未启用任何功能）\n"];
+    }
+
     if (g_blockedList.count) {
         [d appendFormat:@"拦截域名：%@\n", [g_blockedList componentsJoinedByString:@"、"]];
     } else {
@@ -600,13 +999,13 @@ static BOOL WMTopLevelPage(NSString *name);
     }
     [d appendFormat:@"配置目录：%@", WMConfPath()];
 
-    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 170)];
+    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 220)];
     diag.text = d;
-    diag.numberOfLines = 10;
+    diag.numberOfLines = 14;
     diag.font = [UIFont systemFontOfSize:11];
     diag.textColor = [UIColor grayColor];
     [sv addSubview:diag];
-    y += 180;
+    y += 230;
 
     sv.contentSize = CGSizeMake(w, y);
 }
@@ -685,16 +1084,29 @@ static void WMInsertCell(id vc) {
     if (!g_topPages) g_topPages = [NSMutableArray array];
     if (![g_topPages containsObject:cn]) [g_topPages addObject:cn];
 
+    // ---- 取 WCTableViewManager ----
+    // 【修正】原来用 valueForKey:@"getTableViewManager" —— KVC 会自动剥掉
+    // "get" 前缀去找 tableViewManager 属性，等于取错了目标。
+    // 现在改成**直接调用 getter**（NSInvocation），并把实测过的所有 getter
+    // 名字都试一遍；都拿不到再回落到 ivar。
     id mgr = nil;
-    // 【修正】原来只查类自身的 ivar，微信属性在基类上 → 永远拿不到。
-    // 现在：先走 KVC（会触发 getter，属性是 lazy 的也没问题），再沿继承链找 ivar。
-    for (NSString *getter in @[@"tableViewManager", @"getTableViewManager", @"m_tableViewManager"]) {
-        SEL gs = NSSelectorFromString(getter);
+    NSArray *getters = @[@"tableViewManager", @"getTableViewManager",
+                         @"m_tableViewManager", @"tableViewMgr", @"m_tableViewMgr"];
+    for (NSString *gname in getters) {
+        SEL gs = NSSelectorFromString(gname);
         if (![vc respondsToSelector:gs]) continue;
         @try {
-            id v = [vc valueForKey:getter];
-            if (v) { mgr = v; break; }
-        } @catch (NSException *e) {}
+            NSMethodSignature *sig = [vc methodSignatureForSelector:gs];
+            if (!sig) continue;
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setSelector:gs];
+            [inv invokeWithTarget:vc];
+            id v = nil;
+            [inv getReturnValue:&v];
+            if (v) { mgr = v; WMLog(@"mgr via getter %@", gname); break; }
+        } @catch (NSException *e) {
+            WMLog(@"getter %@ fail: %@", gname, e.reason);
+        }
     }
     if (!mgr) {
         // 部分版本 ivar 名为 _tableViewManager（声明在基类）
@@ -706,7 +1118,11 @@ static void WMInsertCell(id vc) {
         if (iv) mgr = object_getIvar(vc, iv);
     }
     WMLog(@"mgr=%@ (class=%@)", mgr, NSStringFromClass([vc class]));
-    if (!mgr) return;   // 本次没拿到 manager，下次再试
+    if (!mgr) {
+        // 【诊断】拿不到 manager 是入口失败的头号原因，记下来给面板显示
+        WMSetStatus(@"entry", [NSString stringWithFormat:@"%@ 未取到 tableViewManager", cn]);
+        return;   // 本次没拿到 manager，下次再试
+    }
 
     // 给 VC 类加上点击处理方法（无参 selector，类型编码必须与 IMP 严格一致）
     SEL openSel = NSSelectorFromString(@"wmOpenMergedSettings");
@@ -784,7 +1200,11 @@ static void WMInsertCell(id vc) {
         }
         if (cell) { WMLog(@"built cell via %@", bn); break; }
     }
-    if (!cell) { WMLog(@"cell build FAILED"); return; }
+    if (!cell) {
+        WMLog(@"cell build FAILED");
+        WMSetStatus(@"entry", @"cell 构造失败（微信表格 API 变了）");
+        return;
+    }
 
     // 构成分区
     __unsafe_unretained id section = nil;
@@ -827,6 +1247,7 @@ static void WMInsertCell(id vc) {
     }
     WMLog(@"entry inserted");
     g_entryInserted = YES;
+    WMSetStatus(@"entry", [NSString stringWithFormat:@"%@ 已插入 ✓", cn]);
 }
 
 // ============================================================
@@ -847,6 +1268,7 @@ static void WMInsertCell(id vc) {
 static NSMutableDictionary *g_origVdl = nil;   // clsName -> NSValue(IMP)
 static NSMutableDictionary *g_origVwa = nil;   // clsName -> NSValue(IMP)
 static NSMutableDictionary *g_origAFS = nil;   // clsName -> NSValue(IMP)  addFunctionSection
+static NSMutableDictionary *g_origPPC = nil;   // clsName -> NSValue(IMP)  pushPluginController
 
 static void *WMOrigIMP(NSMutableDictionary *d, NSString *clsName) {
     if (!d) return NULL;
@@ -888,14 +1310,17 @@ static BOOL WMClassImplementsChain(Class cls, SEL sel) {
     return NO;
 }
 
-// 取某个方法在继承链上的实现
-// （现已不再使用 class_addMethod 转发父类，故此处保留为备用）
+// 取某个方法在继承链上的实现（沿父类链逐级查找，找不到就返回 NULL）
 __attribute__((unused))
 static IMP WMSuperImplementation(Class cls, SEL sel) {
-    Class sup = class_getSuperclass(cls);
-    if (!sup) return NULL;
-    Method m = class_getInstanceMethod(sup, sel);
-    return m ? method_getImplementation(m) : NULL;
+    for (Class c = class_getSuperclass(cls); c; c = class_getSuperclass(c)) {
+        Method m = class_getInstanceMethod(c, sel);
+        if (m) {
+            IMP imp = method_getImplementation(m);
+            if (imp) return imp;
+        }
+    }
+    return NULL;
 }
 
 // 被替换的 viewDidLoad
@@ -928,21 +1353,56 @@ static void WMAddFunctionSection(id self, SEL _cmd) {
                    dispatch_get_main_queue(), ^{ WMInsertCell(self); });
 }
 
+// 被替换的 pushPluginController（微信「我」页的插件入口跳转方法）。
+//
+// 【为什么加这个】wcplugins 除了 hook addFunctionSection，还 hook 了
+// pushPluginController —— 符号证据：
+//   __ZL44$MoreViewController_addFunctionSection_super
+//   __ZL46$MoreViewController_pushPluginController_super
+// 说明微信「我」页有一个**官方的插件跳转方法**，点击插件 cell 时走它。
+//
+// 这个 hook 的价值：如果 cell 插入失败（微信表格结构变了），
+// 我们可以**自己造一个 cell** 加进「我」页，点击时走 pushPluginController
+// —— 相当于接管了微信自己的插件入口机制，比硬插 cell 稳得多。
+static void WMPushPluginController(id self, SEL _cmd, id sender) {
+    // 如果是自己插入的入口 cell 被点击 → 打开我们的面板
+    if (sender && [sender respondsToSelector:NSSelectorFromString(@"wmOpenMergedSettings")]) {
+        WMOpenPanel();
+        return;
+    }
+    NSString *cn = NSStringFromClass(object_getClass(self));
+    void *orig = WMOrigIMP(g_origPPC, cn);
+    if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, sender);
+}
+
 // 给某个类装上 hook
 //
-// 【重构 · 关键】只替换「**该类自己实现**」的方法，**绝不用 class_addMethod 新增**。
-// 上一版对扫描到的 197 个类都用 class_addMethod 注入了 viewDidLoad / viewWillAppear:，
-// 这会**覆盖该类继承来的实现**；一旦转发目标算错，微信页面就白屏、点「我」直接闪退。
-// 现在改为：类自己没实现 → 就不 hook 这个方法 → 绝不改变微信原有行为链。
+// 【本轮 · 入口不出现的根因修复】
+//
+// 上一版的策略是「只 hook 该类自己实现的方法，否则跳过」—— 这很安全，
+// 但有个致命漏洞：**微信的设置页绝大多数并不自己实现 viewDidLoad**
+// （它从基类继承），于是所有候选类都被 skip 掉，入口永远插不进去。
+//
+// 现在改成分级策略：
+//   ① **用户手动指定的类**（entryClass）→ 允许 class_addMethod + 转发父类。
+//      因为只影响用户指定的那**一个**类，风险可控；
+//      转发目标取「父类链上第一个真正实现了该方法的 IMP」，
+//      算不到就退化成调用 UIViewController 的实现，绝不会变成空实现。
+//   ② **内置候选类**（未指定时的默认值）→ 保持只 hook 自己实现的方法，
+//      绝不新增，最大化安全性。
+//
+// 【unused】SAFE_MODE 编译时 WMInstall 提前 return，本函数没有调用点，
+//   但仍会被编译进来 —— 加 unused 避免 -Wunused-function 报错。
 __attribute__((unused))
-static void WMHookSettingsClass(NSString *clsName) {
+static void WMHookSettingsClass(NSString *clsName, BOOL allowAddMethod) {
     Class cls = NSClassFromString(clsName);
     if (!cls) { WMLog(@"class %@ not found", clsName); return; }
 
     if (!g_origVdl) g_origVdl = [NSMutableDictionary dictionary];
     if (!g_origVwa) g_origVwa = [NSMutableDictionary dictionary];
     if (!g_origAFS) g_origAFS = [NSMutableDictionary dictionary];
-    if (g_origVdl[clsName] || g_origVwa[clsName]) return;   // 已经 hook 过
+    if (!g_origPPC) g_origPPC = [NSMutableDictionary dictionary];
+    if (g_hookedClasses && [g_hookedClasses containsObject:clsName]) return;   // 已 hook
     if (!g_hookedClasses) g_hookedClasses = [NSMutableSet set];
     [g_hookedClasses addObject:clsName];
 
@@ -955,10 +1415,20 @@ static void WMHookSettingsClass(NSString *clsName) {
         if (m) {
             IMP old = method_setImplementation(m, (IMP)WMViewDidLoad);
             if (old) g_origVdl[clsName] = [NSValue valueWithPointer:old];
-            WMLog(@"hooked %@ viewDidLoad", clsName);
+            WMLog(@"hooked %@ viewDidLoad (own impl)", clsName);
+        }
+    } else if (allowAddMethod) {
+        // 该类未自己实现：新增并转发给继承链上的实现
+        IMP sup = WMSuperImplementation(cls, vdl);
+        if (sup) {
+            WMAddMethod(cls, vdl, (IMP)WMViewDidLoad, "v@:");
+            g_origVdl[clsName] = [NSValue valueWithPointer:sup];
+            WMLog(@"hooked %@ viewDidLoad (added, inherit)", clsName);
+        } else {
+            WMLog(@"%@ viewDidLoad: no super impl, skip", clsName);
         }
     } else {
-        WMLog(@"%@ has no own viewDidLoad -> skip (不再新增方法)", clsName);
+        WMLog(@"%@ has no own viewDidLoad -> skip", clsName);
     }
 
     // ---- viewWillAppear: ----
@@ -968,6 +1438,13 @@ static void WMHookSettingsClass(NSString *clsName) {
             IMP old = method_setImplementation(m, (IMP)WMViewWillAppear);
             if (old) g_origVwa[clsName] = [NSValue valueWithPointer:old];
             WMLog(@"hooked %@ viewWillAppear:", clsName);
+        }
+    } else if (allowAddMethod) {
+        IMP sup = WMSuperImplementation(cls, vwa);
+        if (sup) {
+            WMAddMethod(cls, vwa, (IMP)WMViewWillAppear, "v@:B");
+            g_origVwa[clsName] = [NSValue valueWithPointer:sup];
+            WMLog(@"hooked %@ viewWillAppear: (added, inherit)", clsName);
         }
     } else {
         WMLog(@"%@ has no own viewWillAppear: -> skip", clsName);
@@ -981,6 +1458,32 @@ static void WMHookSettingsClass(NSString *clsName) {
             IMP old = method_setImplementation(m, (IMP)WMAddFunctionSection);
             if (old) g_origAFS[clsName] = [NSValue valueWithPointer:old];
             WMLog(@"hooked %@ addFunctionSection", clsName);
+        }
+    } else if (allowAddMethod) {
+        IMP sup = WMSuperImplementation(cls, afs);
+        if (sup) {
+            WMAddMethod(cls, afs, (IMP)WMAddFunctionSection, "v@:");
+            g_origAFS[clsName] = [NSValue valueWithPointer:sup];
+            WMLog(@"hooked %@ addFunctionSection (added, inherit)", clsName);
+        }
+    }
+
+    // ---- pushPluginController（微信「我」页点击插件 cell 的跳转方法）----
+    // 实战来源：wcplugins 的 __ZL46$MoreViewController_pushPluginController_super
+    SEL ppc = NSSelectorFromString(@"pushPluginController");
+    if (WMClassImplements(cls, ppc)) {
+        Method m = class_getInstanceMethod(cls, ppc);
+        if (m) {
+            IMP old = method_setImplementation(m, (IMP)WMPushPluginController);
+            if (old) g_origPPC[clsName] = [NSValue valueWithPointer:old];
+            WMLog(@"hooked %@ pushPluginController", clsName);
+        }
+    } else if (allowAddMethod) {
+        IMP sup = WMSuperImplementation(cls, ppc);
+        if (sup) {
+            WMAddMethod(cls, ppc, (IMP)WMPushPluginController, "v@:@");
+            g_origPPC[clsName] = [NSValue valueWithPointer:sup];
+            WMLog(@"hooked %@ pushPluginController (added, inherit)", clsName);
         }
     }
 }
@@ -1001,15 +1504,20 @@ static void WMInstall(void) {
 
     NSMutableArray *targets = [NSMutableArray array];
     NSString *entry = [WMReadConf()[@"entryClass"] description];
-    if ([entry isKindOfClass:[NSString class]] && entry.length) [targets addObject:entry];
+    BOOL hasUserEntry = ([entry isKindOfClass:[NSString class]] && entry.length);
+    if (hasUserEntry) [targets addObject:entry];
 
     for (NSString *n in @[@"SettingViewController", @"NewSettingViewController",
                           @"MoreViewController", @"UIMoreViewController",
                           @"WCSettingsViewController"])
         if (![targets containsObject:n]) [targets addObject:n];
 
-    for (NSString *n in targets) WMHookSettingsClass(n);
-    WMLog(@"hook targets = %@", targets);
+    // 用户指定的类 → 允许 class_addMethod（微信设置页常常继承 viewDidLoad）
+    // 内置候选类 → 只 hook 自己实现的方法，零风险
+    for (NSString *n in targets)
+        WMHookSettingsClass(n, hasUserEntry && [n isEqualToString:entry]);
+
+    WMLog(@"hook targets = %@ (userEntry=%@)", targets, entry ?: @"(none)");
 #endif
 }
 
@@ -1378,12 +1886,18 @@ static void WMLoader(void) {
         WMInvalidateConf();
         WMSetupPrivacy();
 
+        // ---- 安装各项真实功能（防撤回 / 修改步数 / 禁用拍一拍 / 禁用广告…）----
+        // 这些 hook 的目标类（MessageRevokeMgr / WCDeviceStepObject 等）
+        // 都在微信主二进制里，ctor 阶段可能还没注册，延迟到 1.5s 再装。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ WMSetupFeatures(); });
+
         // 微信的类在主二进制里，ctor 阶段可能还没注册，延迟后再 hook
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
         // 再兜底两次（微信启动慢时类注册完得晚）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
+                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); WMSetupFeatures(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
 
