@@ -59,7 +59,7 @@ static NSArray *WMFeatures(void) {
 
 static NSMutableDictionary *WMReadConf(void) {
     NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:WMConfPath()];
-    if (!d) d = [NSMutableDictionary mutableDictionary];
+    if (!d) d = [NSMutableDictionary dictionary];
     for (NSDictionary *f in WMFeatures())
         if (d[f[@"key"]] == nil) d[f[@"key"]] = @YES;
     return d;
@@ -184,14 +184,22 @@ static void WMSetupPrivacy(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"整合插件";
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    if (@available(iOS 13.0, *)) {
+        self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    } else {
+        self.view.backgroundColor = [UIColor groupTableViewBackgroundColor];
+    }
 }
 
 - (void)viewWillAppear:(BOOL)a { [super viewWillAppear:a]; [self wmRebuild]; }
 
 - (UIView *)wmRow:(NSDictionary *)f y:(CGFloat)y w:(CGFloat)w {
     UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, y, w, 62)];
-    row.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    if (@available(iOS 13.0, *)) {
+        row.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    } else {
+        row.backgroundColor = [UIColor whiteColor];
+    }
 
     UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(16, 7, w-110, 26)];
     t.text = f[@"label"]; t.font = [UIFont systemFontOfSize:16];
@@ -199,7 +207,7 @@ static void WMSetupPrivacy(void) {
 
     UILabel *d = [[UILabel alloc] initWithFrame:CGRectMake(16, 32, w-110, 20)];
     d.text = f[@"desc"]; d.font = [UIFont systemFontOfSize:12];
-    d.textColor = [UIColor secondaryLabelColor];
+    d.textColor = @available(iOS 13.0, *) ? [UIColor secondaryLabelColor] : [UIColor grayColor];
     [row addSubview:d];
 
     UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(w-70, 15, 51, 31)];
@@ -241,7 +249,7 @@ static void WMSetupPrivacy(void) {
     foot.text = @"隐私防护：拦截 dumpapp.com 上报、第三方追踪与广告标识符(IDFA)。\nAI / 表情 / 下载等主动使用的功能不受影响。";
     foot.numberOfLines = 3;
     foot.font = [UIFont systemFontOfSize:12];
-    foot.textColor = [UIColor secondaryLabelColor];
+    foot.textColor = @available(iOS 13.0, *) ? [UIColor secondaryLabelColor] : [UIColor grayColor];
     [self.view addSubview:foot];
 }
 @end
