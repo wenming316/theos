@@ -54,6 +54,7 @@ static NSArray *WMFeatures(void) {
         @{ @"key": @"redpacket", @"label": @"红包 / 防撤回",      @"desc": @"红包提醒、消息防撤回" },
         @{ @"key": @"moments",   @"label": @"朋友圈增强",        @"desc": @"朋友圈相关增强" },
         @{ @"key": @"privacy",   @"label": @"隐私防护",          @"desc": @"拦截后台上报 / IDFA（默认开）" },
+        @{ @"key": @"fab",       @"label": @"悬浮球入口",        @"desc": @"右下角小圆点，任何页面都能打开面板" },
     ];
 }
 
@@ -361,6 +362,14 @@ static void WMSetupPrivacy(void) {
 
 // 记录实际命中的类名，供诊断页展示（在 6b 节定义，此处前向声明）
 static NSMutableArray *g_foundClasses = nil;
+static BOOL g_entryInserted = NO;   // 是否已成功往设置页插入入口 cell
+
+// 前向声明（第 6c 节实现）
+static void WMInstallFab(void);
+static void WMOpenPanel(void);
+static Ivar WMFindIvar(Class cls, const char *name);
+static BOOL WMClassImplementsChain(Class cls, SEL sel);
+static BOOL WMFabVisible(void);
 
 // ============================================================
 // 4. 设置面板控制器
@@ -377,7 +386,16 @@ static NSMutableArray *g_foundClasses = nil;
     } else {
         self.view.backgroundColor = [UIColor groupTableViewBackgroundColor];
     }
+    // modal 方式打开时给个关闭按钮
+    if (self.navigationController.viewControllers.firstObject == self) {
+        self.navigationItem.leftBarButtonItem =
+            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                          target:self
+                                                          action:@selector(wmCloseSelf)];
+    }
 }
+
+- (void)wmCloseSelf { [self dismissViewControllerAnimated:YES completion:nil]; }
 
 - (void)viewWillAppear:(BOOL)a { [super viewWillAppear:a]; [self wmRebuild]; }
 
@@ -420,6 +438,7 @@ static NSMutableArray *g_foundClasses = nil;
     WMWriteConf(c);
     WMInvalidateConf();   // 立即让缓存失效，开关即时生效
     WMLog(@"set %@=%@", key, sender.on ? @"ON" : @"OFF");
+    if ([key isEqualToString:@"fab"]) WMInstallFab();   // 悬浮球开关即时生效
 }
 
 - (void)wmRebuild {
@@ -463,6 +482,9 @@ static NSMutableArray *g_foundClasses = nil;
     [d appendFormat:@"微信版本：%@\n", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知"];
     [d appendFormat:@"已命中设置页类：%@\n",
         (g_foundClasses.count ? [g_foundClasses componentsJoinedByString:@", "] : @"（未命中）")];
+    [d appendFormat:@"设置页入口：%@\n",
+        (g_entryInserted ? @"已插入 ✓" : @"未插入（用右下角悬浮球进入）")];
+    [d appendFormat:@"悬浮球：%@\n", (WMFabVisible() ? @"已显示 ✓" : @"未显示")];
     [d appendFormat:@"已拦截请求：%lu 次\n", (unsigned long)g_blockedCount];
     if (g_blockedList.count) {
         [d appendFormat:@"拦截域名：%@\n", [g_blockedList componentsJoinedByString:@"、"]];
@@ -471,9 +493,9 @@ static NSMutableArray *g_foundClasses = nil;
     }
     [d appendFormat:@"配置目录：%@", WMConfPath()];
 
-    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 130)];
+    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 150)];
     diag.text = d;
-    diag.numberOfLines = 6;
+    diag.numberOfLines = 8;
     diag.font = [UIFont systemFontOfSize:11];
     diag.textColor = [UIColor grayColor];
     [self.view addSubview:diag];
@@ -485,9 +507,13 @@ static NSMutableArray *g_foundClasses = nil;
 // ============================================================
 
 // 入口 cell 被点击时调用的 IMP。
-// 注意：作为 Objective-C 方法的 IMP，签名必须是 (id self, SEL _cmd, ...)
-// 这里多带一个参数（cell 自身），与下面的类型编码 "v24@0:8@16" 对应。
-static void WMPushSettings(id self, SEL _cmd, id sender) {
+//
+// 【修正】之前写成 "v24@0:8@16" —— 返回类型 "v24" 是**非法**的类型编码，
+// runtime 解析 method_getTypeEncoding 时会得到错误的参数个数，
+// 一旦 cell 被点击就必崩。另外微信的 cell 点击是「向 target 发送 sel」，
+// 不带参数，所以 IMP 应该是两参形式 (self, _cmd)，不是三参。
+// 类型编码 "v@:" = 返回 void，无参数。
+static void WMPushSettings(id self, SEL _cmd) {
     @try {
         WMSettingsController *c = [[WMSettingsController alloc] init];
         UINavigationController *nav = [self navigationController];
@@ -532,19 +558,31 @@ static void WMInsertCell(id vc) {
     if (objc_getAssociatedObject(vc, &kWMInserted)) return;
 
     id mgr = nil;
-    if ([vc respondsToSelector:NSSelectorFromString(@"tableViewManager")])
-        mgr = [vc valueForKey:@"tableViewManager"];
+    // 【修正】原来只查类自身的 ivar，微信属性在基类上 → 永远拿不到。
+    // 现在：先走 KVC（会触发 getter，属性是 lazy 的也没问题），再沿继承链找 ivar。
+    for (NSString *getter in @[@"tableViewManager", @"getTableViewManager", @"m_tableViewManager"]) {
+        SEL gs = NSSelectorFromString(getter);
+        if (![vc respondsToSelector:gs]) continue;
+        @try {
+            id v = [vc valueForKey:getter];
+            if (v) { mgr = v; break; }
+        } @catch (NSException *e) {}
+    }
     if (!mgr) {
-        // 部分版本 ivar 名为 _tableViewManager
-        Ivar iv = class_getInstanceVariable([vc class], "_tableViewManager");
+        // 部分版本 ivar 名为 _tableViewManager（声明在基类）
+        Ivar iv = WMFindIvar([vc class], "_tableViewManager");
         if (iv) mgr = object_getIvar(vc, iv);
     }
-    WMLog(@"mgr=%@", mgr);
+    if (!mgr) {
+        Ivar iv = WMFindIvar([vc class], "tableViewManager");
+        if (iv) mgr = object_getIvar(vc, iv);
+    }
+    WMLog(@"mgr=%@ (class=%@)", mgr, NSStringFromClass([vc class]));
     if (!mgr) return;   // 本次没拿到 manager，下次再试
 
-    // 给 VC 类加上点击处理方法
+    // 给 VC 类加上点击处理方法（无参 selector，类型编码必须与 IMP 严格一致）
     SEL openSel = NSSelectorFromString(@"wmOpenMergedSettings");
-    WMAddMethod([vc class], openSel, (IMP)WMPushSettings, "v24@0:8@16");
+    WMAddMethod([vc class], openSel, (IMP)WMPushSettings, "v@:");
 
     // 构造 cell：依次尝试微信已知的几种构造器签名
     NSArray *builders = @[
@@ -655,6 +693,7 @@ static void WMInsertCell(id vc) {
         if ([tv respondsToSelector:reload]) WMInvoke0(tv, reload);
     }
     WMLog(@"entry inserted");
+    g_entryInserted = YES;
 }
 
 // ============================================================
@@ -693,9 +732,39 @@ static BOOL WMClassImplements(Class cls, SEL sel) {
     return found;
 }
 
+// 【修正】沿**继承链**查找实例变量。
+//   class_getInstanceVariable 只查类自身，不查父类 —— 而微信的
+//   tableViewManager / _tableViewManager 属性通常声明在**基类**
+//   （WCTableViewManagerController 之类）上，所以原来永远取不到 manager，
+//   这是「入口不出现」的直接原因之一。
+static Ivar WMFindIvar(Class cls, const char *name) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        Ivar iv = class_getInstanceVariable(c, name);
+        if (iv) return iv;
+    }
+    return NULL;
+}
+
+// 【修正】沿继承链判断是否实现了某方法（属性 getter 是合成在声明它的类上的，
+//   很可能不在叶子类自己的 method list 里）。
+static BOOL WMClassImplementsChain(Class cls, SEL sel) {
+    for (Class c = cls; c; c = class_getSuperclass(c)) {
+        if (WMClassImplements(c, sel)) return YES;
+    }
+    return NO;
+}
+
+// 取某个方法在继承链上的实现（用于 class_addMethod 后转发给父类）
+static IMP WMSuperImplementation(Class cls, SEL sel) {
+    Class sup = class_getSuperclass(cls);
+    if (!sup) return NULL;
+    Method m = class_getInstanceMethod(sup, sel);
+    return m ? method_getImplementation(m) : NULL;
+}
+
 // 被替换的 viewDidLoad
 static void WMViewDidLoad(id self, SEL _cmd) {
-    NSString *cn = NSStringFromClass([self class]);
+    NSString *cn = NSStringFromClass(object_getClass(self));
     void *orig = WMOrigIMP(g_origVdl, cn);
     if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
     // 延后一点，等微信把 tableViewManager 准备好
@@ -705,20 +774,21 @@ static void WMViewDidLoad(id self, SEL _cmd) {
 
 // 被替换的 viewWillAppear:
 static void WMViewWillAppear(id self, SEL _cmd, BOOL a) {
-    NSString *cn = NSStringFromClass([self class]);
+    NSString *cn = NSStringFromClass(object_getClass(self));
     void *orig = WMOrigIMP(g_origVwa, cn);
     if (orig) ((void (*)(id, SEL, BOOL))orig)(self, _cmd, a);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ WMInsertCell(self); });
 }
 
-// 给某个类装上 hook
+// 给某个类装上 hook（重复调用会自动跳过）
 static void WMHookSettingsClass(NSString *clsName) {
     Class cls = NSClassFromString(clsName);
     if (!cls) { WMLog(@"class %@ not found", clsName); return; }
 
     if (!g_origVdl) g_origVdl = [NSMutableDictionary dictionary];
     if (!g_origVwa) g_origVwa = [NSMutableDictionary dictionary];
+    if (g_origVdl[clsName] || g_origVwa[clsName]) return;   // 已经 hook 过
 
     SEL vdl = NSSelectorFromString(@"viewDidLoad");
     SEL vwa = NSSelectorFromString(@"viewWillAppear:");
@@ -732,10 +802,15 @@ static void WMHookSettingsClass(NSString *clsName) {
             WMLog(@"hooked %@ viewDidLoad (own impl)", clsName);
         }
     } else {
-        // 该类未自己实现：用 class_addMethod 在本类新增并转发给父类
+        // 该类未自己实现：用 class_addMethod 在本类新增并**转发给父类实现**。
+        //
+        // 【修正】原来这里把原 IMP 存成了 NULL，导致微信设置页的
+        // viewDidLoad 被完全顶掉、**一行都不执行** —— 页面表现就是
+        // 表格空白、cell 插不进去，甚至直接卡死。
+        IMP supIMP = WMSuperImplementation(cls, vdl);
         WMAddMethod(cls, vdl, (IMP)WMViewDidLoad, "v@:");
-        g_origVdl[clsName] = [NSValue valueWithPointer:NULL];
-        WMLog(@"hooked %@ viewDidLoad (added, inherit)", clsName);
+        g_origVdl[clsName] = [NSValue valueWithPointer:supIMP];
+        WMLog(@"hooked %@ viewDidLoad (added, inherit=%@)", clsName, supIMP ? @"yes" : @"none");
     }
 
     // ---- viewWillAppear: ----
@@ -747,21 +822,18 @@ static void WMHookSettingsClass(NSString *clsName) {
             WMLog(@"hooked %@ viewWillAppear: (own impl)", clsName);
         }
     } else {
+        IMP supIMP = WMSuperImplementation(cls, vwa);
         WMAddMethod(cls, vwa, (IMP)WMViewWillAppear, "v@:B");
-        g_origVwa[clsName] = [NSValue valueWithPointer:NULL];
-        WMLog(@"hooked %@ viewWillAppear: (added, inherit)", clsName);
+        g_origVwa[clsName] = [NSValue valueWithPointer:supIMP];
+        WMLog(@"hooked %@ viewWillAppear: (added, inherit=%@)", clsName, supIMP ? @"yes" : @"none");
     }
 }
 
 // 兜底：等微信主类都注册完再 hook
 static void WMInstall(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        // 三个候选类名都试，哪个存在 hook 哪个
-        NSArray *cands = @[@"SettingViewController", @"NewSettingViewController", @"MoreViewController"];
-        for (NSString *n in cands) WMHookSettingsClass(n);
-        WMLog(@"hooks installed");
-    });
+    // 三个候选类名都试，哪个存在 hook 哪个（重复调用内部自动去重）
+    NSArray *cands = @[@"SettingViewController", @"NewSettingViewController", @"MoreViewController"];
+    for (NSString *n in cands) WMHookSettingsClass(n);
 }
 
 // ============================================================
@@ -776,69 +848,296 @@ static void WMInstall(void) {
 // 命中即 hook，并记录下来，用户可在诊断页看到实际命中了哪个类。
 // ============================================================
 
-// 判断一个类是否是「微信表格设置页」：自己实现了 tableViewManager /
-// _tableViewManager 之一（这是微信设置页的标志性特征）
+// 判断一个类是否是「微信表格设置页」：沿继承链实现了 tableViewManager
+// 方法，或持有 _tableViewManager / tableViewManager 实例变量。
+// 【修正】原来只查类自身，微信这些属性声明在基类上 → 永远判定失败。
 static BOOL WMLooksLikeSettingsVC(Class cls) {
     if (!cls) return NO;
-    Class superCls = class_getSuperclass(cls);
-    while (superCls) {
-        if (superCls == [UIViewController class]) break;
-        superCls = class_getSuperclass(superCls);
+    // 必须是 UIViewController 的子类
+    BOOL isVC = NO;
+    for (Class c = class_getSuperclass(cls); c; c = class_getSuperclass(c)) {
+        if (c == [UIViewController class]) { isVC = YES; break; }
     }
-    if (!superCls) return NO;   // 不是 UIViewController 子类
+    if (!isVC) return NO;
 
-    // 特征 1：自己实现了 tableViewManager 方法
-    if (WMClassImplements(cls, NSSelectorFromString(@"tableViewManager"))) return YES;
-    // 特征 2：自己声明了 _tableViewManager / tableViewManager 实例变量
-    if (class_getInstanceVariable(cls, "_tableViewManager")) return YES;
-    if (class_getInstanceVariable(cls, "tableViewManager")) return YES;
+    // 特征 1：沿继承链实现了 tableViewManager 相关方法
+    if (WMClassImplementsChain(cls, NSSelectorFromString(@"tableViewManager"))) return YES;
+    if (WMClassImplementsChain(cls, NSSelectorFromString(@"getTableViewManager"))) return YES;
+    // 特征 2：沿继承链声明了 _tableViewManager / tableViewManager 实例变量
+    if (WMFindIvar(cls, "_tableViewManager")) return YES;
+    if (WMFindIvar(cls, "tableViewManager")) return YES;
+    return NO;
+}
+
+// 名称启发式：明显不是页面控制器的关键词（cell / item / header / model …）
+static BOOL WMIsAuxiliaryName(NSString *name) {
+    for (NSString *kw in @[@"Cell", @"Item", @"Header", @"Footer", @"Row",
+                            @"Model", @"Data", @"Param", @"Config", @"Helper",
+                            @"Manager", @"View", @"Label", @"Button"]) {
+        if ([name rangeOfString:kw].location != NSNotFound) return YES;
+    }
     return NO;
 }
 
 static void WMScanForSettingsClasses(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        g_foundClasses = [NSMutableArray array];
+    // 【修正】原来用 dispatch_once 只扫一次 —— 若首次扫描时微信的类还没
+    // 注册完，就永远扫不到设置页类，入口永远不出现。
+    // 改为可重复扫描（已 hook 的类会自动跳过），最多 4 次。
+    static int scanCount = 0;
+    if (scanCount >= 4) return;
+    scanCount++;
+    if (!g_foundClasses) g_foundClasses = [NSMutableArray array];
 
-        int count = objc_getClassList(NULL, 0);
-        if (count <= 0) return;
-        Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
-        if (!classes) return;
-        count = objc_getClassList(classes, count);
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+    if (!classes) return;
+    count = objc_getClassList(classes, count);
 
-        NSMutableArray *hits = [NSMutableArray array];
-        for (int i = 0; i < count; i++) {
-            Class cls = classes[i];
-            // 跳过元类
-            if (class_isMetaClass(cls)) continue;
-            NSString *name = NSStringFromClass(cls);
-            if (!name.length) continue;
-            // 名称启发式：含 Setting / More / Pref / Config
-            BOOL nameHit = NO;
-            for (NSString *kw in @[@"Setting", @"More", @"Pref", @"Config"]) {
-                if ([name rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                    nameHit = YES; break;
-                }
+    NSMutableArray *strong = [NSMutableArray array];   // 有 tableViewManager 特征
+    NSMutableArray *weakHit = [NSMutableArray array];  // 仅名字像设置页
+
+    for (int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        if (class_isMetaClass(cls)) continue;
+        NSString *name = NSStringFromClass(cls);
+        if (!name.length) continue;
+
+        // 名字必须像「设置类」：Setting / Settings / More / Pref / Config
+        BOOL nameHit = NO;
+        for (NSString *kw in @[@"Setting", @"More", @"Pref", @"Config"]) {
+            if ([name rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                nameHit = YES; break;
             }
-            if (!nameHit) continue;
-            if (!WMLooksLikeSettingsVC(cls)) continue;
-            [hits addObject:name];
         }
-        free(classes);
+        if (!nameHit) continue;
+        if (WMIsAuxiliaryName(name)) continue;
 
-        // 静态候选优先在前，其余按名称排序保证稳定
-        NSArray *cands = @[@"SettingViewController", @"NewSettingViewController", @"MoreViewController"];
-        NSMutableArray *ordered = [NSMutableArray array];
-        for (NSString *c in cands) if ([hits containsObject:c]) [ordered addObject:c];
-        for (NSString *h in hits)
-            if (![ordered containsObject:h]) [ordered addObject:h];
+        if (WMLooksLikeSettingsVC(cls)) [strong addObject:name];
+        else if ([name rangeOfString:@"Setting" options:NSCaseInsensitiveSearch].location != NSNotFound)
+            [weakHit addObject:name];   // 二级命中：先 hook 上，插不进去也不报错
+    }
+    free(classes);
 
-        for (NSString *n in ordered) {
-            WMHookSettingsClass(n);
-            [g_foundClasses addObject:n];
+    // 静态候选优先，其余按名称排序保证稳定
+    NSArray *cands = @[@"SettingViewController", @"NewSettingViewController",
+                       @"MoreViewController", @"WCSettingsViewController"];
+    NSMutableArray *ordered = [NSMutableArray array];
+    for (NSString *c in cands) if ([strong containsObject:c]) [ordered addObject:c];
+    for (NSString *h in strong)
+        if (![ordered containsObject:h]) [ordered addObject:h];
+    for (NSString *h in weakHit)
+        if (![ordered containsObject:h]) [ordered addObject:h];
+
+    for (NSString *n in ordered) {
+        WMHookSettingsClass(n);
+        if (![g_foundClasses containsObject:n]) [g_foundClasses addObject:n];
+    }
+    WMLog(@"scan#%d: %d classes, strong=%lu weak=%lu, hooked=%@",
+          scanCount, count, (unsigned long)strong.count, (unsigned long)weakHit.count, ordered);
+}
+
+// ============================================================
+// 6c. 兜底入口：诊断弹窗 + 悬浮球
+// ============================================================
+//
+// 设置页入口依赖「猜对微信的类名 + 猜对 WCTableViewManager 的构造器」，
+// 微信一改版就可能失效。这里提供一条**完全不依赖微信内部结构**的路：
+//   1) 启动后弹一次诊断窗 —— 能看到就证明 dylib 已经注入成功，
+//      并可直接点「打开设置面板」进入；
+//   2) 微信窗口右下角一个可拖动的悬浮球 —— 任何页面都能打开面板。
+// ============================================================
+
+static UIWindow *WMKeyWindow(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in app.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            for (UIWindow *w in ws.windows) if (w.isKeyWindow) return w;
+            if (ws.windows.count) return ws.windows.firstObject;
         }
-        WMLog(@"scanned %d classes, settings candidates = %@", count, ordered);
-    });
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (UIWindow *w in app.windows) if (w.isKeyWindow) return w;
+    return app.windows.firstObject;
+#pragma clang diagnostic pop
+}
+
+// 取当前最顶层的 ViewController（处理 tab / nav / modal 嵌套）
+static UIViewController *WMTopViewController(void) {
+    UIWindow *w = WMKeyWindow();
+    if (!w) return nil;
+    UIViewController *vc = w.rootViewController;
+    for (int i = 0; i < 32 && vc; i++) {
+        if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+        if ([vc isKindOfClass:[UITabBarController class]]) {
+            UIViewController *s = [(UITabBarController *)vc selectedViewController];
+            if (s && s != vc) { vc = s; continue; }
+        }
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UIViewController *t = [(UINavigationController *)vc topViewController];
+            if (t && t != vc) { vc = t; continue; }
+        }
+        break;
+    }
+    return vc;
+}
+
+// 从任意位置打开整合插件面板
+static void WMOpenPanel(void) {
+    UIViewController *top = WMTopViewController();
+    if (!top) { WMLog(@"open panel: no top vc"); return; }
+    @try {
+        WMSettingsController *c = [[WMSettingsController alloc] init];
+        UINavigationController *nav = top.navigationController;
+        if (nav) {
+            [nav pushViewController:c animated:YES];
+        } else {
+            UINavigationController *n = [[UINavigationController alloc] initWithRootViewController:c];
+            n.modalPresentationStyle = UIModalPresentationFullScreen;
+            [top presentViewController:n animated:YES completion:nil];
+        }
+        WMLog(@"panel opened on %@", NSStringFromClass([top class]));
+    } @catch (NSException *e) {
+        WMLog(@"open panel fail: %@", e.reason);
+    }
+}
+
+// ---- 悬浮球 ----
+static UIButton *g_fab = nil;
+static CGPoint g_fabOffset = {0, 0};
+static BOOL g_fabMoved = NO;
+
+@interface WMFabTarget : NSObject
++ (instancetype)shared;
+@end
+
+@implementation WMFabTarget
++ (instancetype)shared { static WMFabTarget *i; static dispatch_once_t o;
+    dispatch_once(&o, ^{ i = [[WMFabTarget alloc] init]; }); return i; }
+
+- (void)wmFabGesture:(UILongPressGestureRecognizer *)g {
+    UIView *v = g.view;
+    if (!v.superview) return;
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan: {
+            CGPoint p = [g locationInView:v.superview];
+            g_fabOffset = CGPointMake(v.center.x - p.x, v.center.y - p.y);
+            g_fabMoved = NO;
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            CGPoint p = [g locationInView:v.superview];
+            v.center = CGPointMake(p.x + g_fabOffset.x, p.y + g_fabOffset.y);
+            g_fabMoved = YES;
+            break;
+        }
+        case UIGestureRecognizerStateEnded: {
+            if (!g_fabMoved) WMOpenPanel();
+            g_fabMoved = NO;
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            g_fabMoved = NO;
+            break;
+        default: break;
+    }
+}
+@end
+
+static void WMInstallFab(void) {
+    if (!WMFeatureOn(@"fab")) { if (g_fab) { [g_fab removeFromSuperview]; g_fab = nil; } return; }    UIWindow *w = WMKeyWindow();
+    if (!w) return;
+    if (g_fab) {
+        if (g_fab.superview != w) [w addSubview:g_fab];
+        return;
+    }
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.bounds = CGRectMake(0, 0, 48, 48);
+    b.center = CGPointMake(w.bounds.size.width - 40, w.bounds.size.height - 180);
+    b.backgroundColor = [UIColor colorWithRed:0.10 green:0.58 blue:0.90 alpha:0.88];
+    b.layer.cornerRadius = 24;
+    b.layer.masksToBounds = YES;
+    b.layer.zPosition = 99999;
+    [b setTitle:@"插件" forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13];
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:[WMFabTarget shared]
+                                                     action:@selector(wmFabGesture:)];
+    lp.minimumPressDuration = 0.18;
+    [b addGestureRecognizer:lp];
+    [w addSubview:b];
+    g_fab = b;
+    WMLog(@"fab installed");
+}
+
+// 悬浮球当前是否可见（供诊断面板查询）
+static BOOL WMFabVisible(void) {
+    return (g_fab != nil && g_fab.superview != nil);
+}
+
+// ---- 诊断弹窗（只弹一次）----
+static NSString *WMDiagFlagPath(void) {
+    return [WMConfPath() stringByAppendingPathComponent:@"diag_shown"];
+}
+
+static void WMShowDiagnosticAttempt(int depth);
+
+static void WMShowDiagnostic(void) {
+    // 用户点过「不再提示」才跳过；默认每次启动都提示一次，
+    // 因为它是「dylib 到底有没有加载成功」的唯一可视证据。
+    if ([[NSFileManager defaultManager] fileExistsAtPath:WMDiagFlagPath()]) return;
+
+    __block void (^show)(void) = nil;
+    show = ^{
+        WMShowDiagnosticAttempt(0);
+    };
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), show);
+}
+
+// 实际弹窗（top VC 还没准备好就重试）
+static void WMShowDiagnosticAttempt(int depth) {
+    UIViewController *top = WMTopViewController();
+    if (!top || top.presentedViewController) {
+        if (depth < 8) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ WMShowDiagnosticAttempt(depth + 1); });
+        }
+        return;
+    }
+    NSString *ver = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知";
+    NSString *cls = g_foundClasses.count
+        ? [g_foundClasses componentsJoinedByString:@", "] : @"（未识别到设置页类）";
+    NSString *msg = [NSString stringWithFormat:
+        @"✅ 已成功注入微信\n\n"
+        @"微信版本：%@\n"
+        @"识别到的设置页类：%@\n"
+        @"已拦截后台请求：%lu 次\n\n"
+        @"若微信「我 → 设置」底部还没出现「整合插件」，"
+        @"点下面的按钮可直接打开功能面板。",
+        ver, cls, (unsigned long)g_blockedCount];
+
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"整合插件已加载"
+                                                               message:msg
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"打开设置面板"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *act) { WMOpenPanel(); }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"不再提示"
+                                          style:UIAlertActionStyleCancel
+                                        handler:^(UIAlertAction *act) {
+        [[NSFileManager defaultManager] createFileAtPath:WMDiagFlagPath()
+                                                 contents:[NSData data]
+                                               attributes:nil];
+    }]];
+    @try { [top presentViewController:a animated:YES completion:nil]; }
+    @catch (NSException *e) { WMLog(@"diag alert fail: %@", e.reason); }
 }
 
 // ============================================================
@@ -855,8 +1154,23 @@ static void WMLoader(void) {
         // 微信的类在主二进制里，ctor 阶段可能还没注册，延迟后再 hook
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
-        // 再兜底一次
+        // 再兜底两次（微信启动慢时类注册完得晚）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
+
+        // ---- 兜底入口：悬浮球 + 诊断弹窗（不依赖微信内部类结构）----
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ WMInstallFab(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ WMShowDiagnostic(); });
+
+        // 微信回到前台时保证悬浮球还在（微信会重建 window）
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *n) { WMInstallFab(); }];
     }
 }
