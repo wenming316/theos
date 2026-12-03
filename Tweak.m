@@ -65,7 +65,15 @@ static NSMutableDictionary *WMReadConf(void) {
     return d;
 }
 static void WMWriteConf(NSMutableDictionary *d) { [d writeToFile:WMConfPath() atomically:YES]; }
-static BOOL WMFeatureOn(NSString *key) { return [WMReadConf()[key] boolValue]; }
+
+// 配置缓存：网络请求非常频繁，不能每次都读磁盘 plist。
+// 开关变化时由 wmSwitch: 调用 WMInvalidateConf() 立即失效。
+static NSMutableDictionary *g_confCache = nil;
+static void WMInvalidateConf(void) { g_confCache = nil; }
+static BOOL WMFeatureOn(NSString *key) {
+    if (!g_confCache) g_confCache = WMReadConf();
+    return [g_confCache[key] boolValue];
+}
 
 // 供功能层查询的 C 接口
 BOOL WMIsFeatureEnabled(const char *key) {
@@ -91,20 +99,139 @@ static void WMAddMethod(Class cls, SEL sel, IMP imp, const char *types) {
 }
 
 // ============================================================
-// 3. 隐私防护：拦截后台上报 + 屏蔽 IDFA
+// 3. 隐私防护：拦截插件自家后台 + 屏蔽 IDFA
 // ============================================================
-static BOOL WMShouldBlockURL(NSURL *url) {
-    if (!url) return NO;
-    NSString *s = [[url absoluteString] lowercaseString];
-    static NSArray *blocked; static dispatch_once_t once;
+
+// ---- 拦截计数（供诊断页展示）----
+static NSUInteger g_blockedCount = 0;
+static NSMutableArray *g_blockedList = nil;   // 最近拦截的域名
+
+static void WMCountBlocked(NSURL *u) {
+    g_blockedCount++;
+    if (!g_blockedList) g_blockedList = [NSMutableArray array];
+    NSString *h = [u host];
+    if (!h.length) h = [u absoluteString];
+    if (!h.length) return;
+    if (![g_blockedList containsObject:h]) {
+        [g_blockedList addObject:h];
+        if (g_blockedList.count > 12) [g_blockedList removeObjectAtIndex:0];
+    }
+}
+//
+// 【关键原理】
+//   本 dylib 注入的是「微信主进程」。NSURLSession 是整个进程共享的，
+//   所以这里 hook 掉 NSURLSession 的网络入口后，
+//   **另外 6 个插件（DouTu / MiYou / PKCWeChatTools / WeChatTweak /
+//   UnderDock 2 / wcplugins）自己发起的上报也会被一并拦截**。
+//   这正是「去掉各插件调用自家后台服务器」这一诉求的落地方式。
+//
+// 【域名策略：拦自家后台，放行第三方 API】
+//   下面两组名单是从 6 个原始插件二进制里 strings 全量提取后人工分类的：
+//     - BLOCKED：插件作者的自家后台 / 遥测 / 授权校验服务器 → 必须拦
+//     - ALLOWED：用户主动使用的第三方 API（AI、翻译、天气等）→ 绝不能拦，
+//                否则表情/AI/红包等核心功能会直接失效
+// ============================================================
+
+// —— 插件作者自家后台 / 遥测 / 上报 ——
+static NSArray *WMBlockedHosts(void) {
+    static NSArray *a; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        blocked = @[
-            @"wxplugin.dumpapp.com", @"dumpapp.com", @"gtatracker", @"icraze",
-            @"/usage/report", @"/integrity/report", @"/plugin/config"
+        a = @[
+            // ---- WeChatTweak 作者后台（dumpapp 系列）----
+            @"wxplugin.dumpapp.com",
+            @"pan.dumpapp.com",
+            @"dumpapp.com",
+            // ---- 全 6 个插件共用的追踪 SDK（com.icraze.gtatracker）----
+            @"gtatracker",
+            @"icraze",
+            // ---- ttson 系列后台 ----
+            @"api.ttson.cn",
+            @"ht.ttson.cn",
+            @"ttson.cn",
+            // ---- PKC 作者后台 ----
+            @"pkc.com",
+            @"pkc.qzz.io",
+            @"com.pkc.work",
+            // ---- 其他插件自建后台 / 遥测 ----
+            @"ai.curtin.top",
+            @"api.lbbb.cc",
+            @"s.lang123.top",
+            @"v.api.aa1.cn",
+            @"yy.2b.baby",
+            @"open.qianyin123.com",
+            @"kittaai.com",
+            @"fakago.com",
+            @"seetacloud.com",
+            @"usage.fineshare.net",
+            // ---- 授权/校验/配置下发类路径 ----
+            @"/usage/report",
+            @"/integrity/report",
+            @"/plugin/config",
+            @"/license/verify",
+            @"/auth/activate",
+            @"/device/check",
         ];
     });
-    for (NSString *b in blocked)
+    return a;
+}
+
+// —— 用户主动使用的第三方服务（白名单，永不拦截）——
+static NSArray *WMAllowedHosts(void) {
+    static NSArray *a; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        a = @[
+            // AI 大模型
+            @"api.openai.com", @"api.deepseek.com", @"api.siliconflow.cn",
+            @"api.minimaxi.com", @"api.ttson.ai", @"models.github.ai",
+            @"models.inference.ai.azure.com", @"ark.cn-beijing.volces.com",
+            @"console.volcengine.com", @"yunwu.ai",
+            // 语音 / 音频（PKC 的配音朗读等）
+            @"peiyin.xunfei.cn", @"openspeech.bytedance.com", @"api.fish.audio",
+            @"fish.audio", @"public-platform.r2.fish.audio",
+            @"fineshare.net", @"fineshare.ai", @"finevoice.ai",
+            // 工具类 API
+            @"api.tianapi.com", @"api.day.app", @"day.app", @"v1.hitokoto.cn",
+            @"restapi.amap.com", @"api.xiaohongshu.com", @"xhslink.cn",
+            // 微信 / 腾讯官方
+            @"mp.weixin.qq.com", @"weixin110.qq.com", @"openstorage.xfyousheng.com",
+            @"comment.sinaimg.cn",
+        ];
+    });
+    return a;
+}
+
+// 判断是否命中白名单（先判白名单，避免误伤功能）
+static BOOL WMHostAllowed(NSString *host) {
+    for (NSString *ok in WMAllowedHosts())
+        if ([host isEqualToString:ok] || [host hasSuffix:[@"." stringByAppendingString:ok]])
+            return YES;
+    return NO;
+}
+
+static BOOL WMShouldBlockURL(NSURL *url) {
+    if (!url) return NO;
+    NSString *host = [[url host] lowercaseString];
+    if (!host.length) host = @"";
+    NSString *s = [[url absoluteString] lowercaseString];
+
+    // 白名单优先：用户主动使用的第三方 API 不受影响
+    if (WMHostAllowed(host)) return NO;
+
+    // 主机名匹配
+    for (NSString *b in WMBlockedHosts()) {
+        if ([b containsString:@"/"]) continue;      // 路径类规则单独处理
+        if ([host isEqualToString:b] || [host hasSuffix:[@"." stringByAppendingString:b]])
+            return YES;
+    }
+    // 路径 / 整串匹配（用于授权校验、遥测上报）
+    for (NSString *b in WMBlockedHosts()) {
+        if (![b containsString:@"/"]) continue;
         if ([s rangeOfString:b].location != NSNotFound) return YES;
+    }
+    // 追踪标识：全 6 个插件共有的 com.icraze.gtatracker
+    if ([s rangeOfString:@"icraze"].location != NSNotFound ||
+        [s rangeOfString:@"gtatracker"].location != NSNotFound) return YES;
+
     return NO;
 }
 
@@ -112,8 +239,16 @@ static NSURLRequest *WMSanitize(NSURLRequest *req) {
     if (!req || !WMFeatureOn(@"privacy") || !WMShouldBlockURL(req.URL)) return req;
     NSMutableURLRequest *m = [req mutableCopy];
     m.URL = [NSURL URLWithString:@"about:blank"];
+    WMCountBlocked(req.URL);
     WMLog(@"blocked -> %@", req.URL);
     return m;
+}
+
+static NSURL *WMSanitizeURL(NSURL *u) {
+    if (!u || !WMFeatureOn(@"privacy") || !WMShouldBlockURL(u)) return u;
+    WMCountBlocked(u);
+    WMLog(@"blocked -> %@", u);
+    return [NSURL URLWithString:@"about:blank"];
 }
 
 // ---- NSURLSession 上报拦截 ----
@@ -121,6 +256,9 @@ static IMP g_origDataTaskWithRequest = NULL;
 static IMP g_origDataTaskWithRequestCB = NULL;
 static IMP g_origDataTaskWithURL = NULL;
 static IMP g_origDataTaskWithURLCB = NULL;
+static IMP g_origUploadTaskWithRequest = NULL;
+static IMP g_origDownloadTaskWithRequest = NULL;
+static IMP g_origDownloadTaskWithURL = NULL;
 
 static id WMDataTaskWithRequest(id self, SEL _cmd, NSURLRequest *r) {
     NSURLRequest *s = WMSanitize(r);
@@ -133,14 +271,46 @@ static id WMDataTaskWithRequestCB(id self, SEL _cmd, NSURLRequest *r, id cb) {
     return ((id (*)(id, SEL, NSURLRequest *, id))g_origDataTaskWithRequestCB)(self, _cmd, s, cb);
 }
 static id WMDataTaskWithURL(id self, SEL _cmd, NSURL *u) {
-    if (WMFeatureOn(@"privacy") && WMShouldBlockURL(u)) u = [NSURL URLWithString:@"about:blank"];
+    NSURL *s = WMSanitizeURL(u);
     if (!g_origDataTaskWithURL) return nil;
-    return ((id (*)(id, SEL, NSURL *))g_origDataTaskWithURL)(self, _cmd, u);
+    return ((id (*)(id, SEL, NSURL *))g_origDataTaskWithURL)(self, _cmd, s);
 }
 static id WMDataTaskWithURLCB(id self, SEL _cmd, NSURL *u, id cb) {
-    if (WMFeatureOn(@"privacy") && WMShouldBlockURL(u)) u = [NSURL URLWithString:@"about:blank"];
+    NSURL *s = WMSanitizeURL(u);
     if (!g_origDataTaskWithURLCB) return nil;
-    return ((id (*)(id, SEL, NSURL *, id))g_origDataTaskWithURLCB)(self, _cmd, u, cb);
+    return ((id (*)(id, SEL, NSURL *, id))g_origDataTaskWithURLCB)(self, _cmd, s, cb);
+}
+// 上传任务（插件上报图片/日志常用）
+static id WMUploadTaskWithRequest(id self, SEL _cmd, NSURLRequest *r) {
+    NSURLRequest *s = WMSanitize(r);
+    if (!g_origUploadTaskWithRequest) return nil;
+    return ((id (*)(id, SEL, NSURLRequest *))g_origUploadTaskWithRequest)(self, _cmd, s);
+}
+// 下载任务
+static id WMDownloadTaskWithRequest(id self, SEL _cmd, NSURLRequest *r) {
+    NSURLRequest *s = WMSanitize(r);
+    if (!g_origDownloadTaskWithRequest) return nil;
+    return ((id (*)(id, SEL, NSURLRequest *))g_origDownloadTaskWithRequest)(self, _cmd, s);
+}
+static id WMDownloadTaskWithURL(id self, SEL _cmd, NSURL *u) {
+    NSURL *s = WMSanitizeURL(u);
+    if (!g_origDownloadTaskWithURL) return nil;
+    return ((id (*)(id, SEL, NSURL *))g_origDownloadTaskWithURL)(self, _cmd, s);
+}
+
+// ---- NSURLConnection（老 API，部分插件仍在用）----
+static IMP g_origSendSync = NULL;
+static IMP g_origSendAsync = NULL;
+
+static id WMSendSynchronousRequest(id self, SEL _cmd, NSURLRequest *r, NSURLResponse **resp, NSError **err) {
+    NSURLRequest *s = WMSanitize(r);
+    if (!g_origSendSync) return nil;
+    return ((id (*)(id, SEL, NSURLRequest *, NSURLResponse **, NSError **))g_origSendSync)(self, _cmd, s, resp, err);
+}
+static void WMSendAsynchronousRequest(id self, SEL _cmd, NSURLRequest *r, id queue, id cb) {
+    NSURLRequest *s = WMSanitize(r);
+    if (!g_origSendAsync) return;
+    ((void (*)(id, SEL, NSURLRequest *, id, id))g_origSendAsync)(self, _cmd, s, queue, cb);
 }
 
 // ---- IDFA 屏蔽 ----
@@ -154,7 +324,7 @@ static id WMAdvertisingIdentifier(id self, SEL _cmd) {
 }
 
 static void WMSetupPrivacy(void) {
-    // NSURLSession：只 hook 微信实际会用到的上报入口
+    // NSURLSession：拦截数据 / 上传 / 下载任务入口
     Class session = NSClassFromString(@"NSURLSession");
     if (session) {
         g_origDataTaskWithRequest =
@@ -165,14 +335,32 @@ static void WMSetupPrivacy(void) {
             WMSwap(session, NSSelectorFromString(@"dataTaskWithURL:"), (IMP)WMDataTaskWithURL);
         g_origDataTaskWithURLCB =
             WMSwap(session, NSSelectorFromString(@"dataTaskWithURL:completionHandler:"), (IMP)WMDataTaskWithURLCB);
+        g_origUploadTaskWithRequest =
+            WMSwap(session, NSSelectorFromString(@"uploadTaskWithRequest:"), (IMP)WMUploadTaskWithRequest);
+        g_origDownloadTaskWithRequest =
+            WMSwap(session, NSSelectorFromString(@"downloadTaskWithRequest:"), (IMP)WMDownloadTaskWithRequest);
+        g_origDownloadTaskWithURL =
+            WMSwap(session, NSSelectorFromString(@"downloadTaskWithURL:"), (IMP)WMDownloadTaskWithURL);
+    }
+    // NSURLConnection：老 API，部分插件仍走这里
+    Class conn = NSClassFromString(@"NSURLConnection");
+    if (conn) {
+        g_origSendSync = WMSwap(conn, NSSelectorFromString(@"sendSynchronousRequest:returningResponse:error:"),
+                                (IMP)WMSendSynchronousRequest);
+        g_origSendAsync = WMSwap(conn, NSSelectorFromString(@"sendAsynchronousRequest:queue:completionHandler:"),
+                                 (IMP)WMSendAsynchronousRequest);
     }
     // ASIdentifierManager（在 AdSupport.framework 里）
     Class asid = NSClassFromString(@"ASIdentifierManager");
     if (asid) {
         g_origAdvId = WMSwap(asid, NSSelectorFromString(@"advertisingIdentifier"), (IMP)WMAdvertisingIdentifier);
     }
-    WMLog(@"privacy hooks installed (session=%@ asid=%@)", session ? @"ok" : @"no", asid ? @"ok" : @"no");
+    WMLog(@"privacy hooks installed (session=%@ conn=%@ asid=%@)",
+          session ? @"ok" : @"no", conn ? @"ok" : @"no", asid ? @"ok" : @"no");
 }
+
+// 记录实际命中的类名，供诊断页展示（在 6b 节定义，此处前向声明）
+static NSMutableArray *g_foundClasses = nil;
 
 // ============================================================
 // 4. 设置面板控制器
@@ -230,6 +418,7 @@ static void WMSetupPrivacy(void) {
     NSMutableDictionary *c = WMReadConf();
     c[key] = @(sender.on);
     WMWriteConf(c);
+    WMInvalidateConf();   // 立即让缓存失效，开关即时生效
     WMLog(@"set %@=%@", key, sender.on ? @"ON" : @"OFF");
 }
 
@@ -250,7 +439,9 @@ static void WMSetupPrivacy(void) {
     }
 
     UILabel *foot = [[UILabel alloc] initWithFrame:CGRectMake(16, y+16, w-32, 70)];
-    foot.text = @"隐私防护：拦截 dumpapp.com 上报、第三方追踪与广告标识符(IDFA)。\nAI / 表情 / 下载等主动使用的功能不受影响。";
+    foot.text = @"隐私防护：已拦截 6 个插件自带的自家后台上报（dumpapp / ttson / pkc 等）"
+                 @"与共用追踪 SDK，并屏蔽广告标识符(IDFA)。\n"
+                 @"AI / 表情 / 下载等你主动使用的第三方服务不受影响。";
     foot.numberOfLines = 3;
     foot.font = [UIFont systemFontOfSize:12];
     if (@available(iOS 13.0, *)) {
@@ -259,6 +450,33 @@ static void WMSetupPrivacy(void) {
         foot.textColor = [UIColor grayColor];
     }
     [self.view addSubview:foot];
+
+    // ---- 诊断信息 ----
+    y += 96;
+    UILabel *diagTitle = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 22)];
+    diagTitle.text = @"运行诊断";
+    diagTitle.font = [UIFont boldSystemFontOfSize:13];
+    [self.view addSubview:diagTitle];
+    y += 24;
+
+    NSMutableString *d = [NSMutableString string];
+    [d appendFormat:@"微信版本：%@\n", [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"未知"];
+    [d appendFormat:@"已命中设置页类：%@\n",
+        (g_foundClasses.count ? [g_foundClasses componentsJoinedByString:@", "] : @"（未命中）")];
+    [d appendFormat:@"已拦截请求：%lu 次\n", (unsigned long)g_blockedCount];
+    if (g_blockedList.count) {
+        [d appendFormat:@"拦截域名：%@\n", [g_blockedList componentsJoinedByString:@"、"]];
+    } else {
+        [d appendString:@"拦截域名：暂无\n"];
+    }
+    [d appendFormat:@"配置目录：%@", WMConfPath()];
+
+    UILabel *diag = [[UILabel alloc] initWithFrame:CGRectMake(16, y, w-32, 130)];
+    diag.text = d;
+    diag.numberOfLines = 6;
+    diag.font = [UIFont systemFontOfSize:11];
+    diag.textColor = [UIColor grayColor];
+    [self.view addSubview:diag];
 }
 @end
 
@@ -341,45 +559,47 @@ static void WMInsertCell(id vc) {
         if (![mgr respondsToSelector:bs]) continue;
         NSMethodSignature *sig = [mgr methodSignatureForSelector:bs];
         if (!sig) continue;
-        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+
+        // 按「参数名」逐个填值，而不是靠位置猜——微信这几个构造器的参数顺序
+        // 并不一致（imageName 与 accessoryType 的先后在不同版本里会变），
+        // 按位置填会把 accessoryType 填到 imageName 上，导致 cell 显示异常。
+        NSArray *parts = [bn componentsSeparatedByString:@":"];
+        NSMethodSignature *isig = sig;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:isig];
         [inv setSelector:bs];
 
         SEL as = openSel;
         id tgt = vc;
         id title = @"整合插件 · 功能设置";
         id right = nil;
+        NSInteger at = 1; // UITableViewCellAccessoryDisclosureIndicator
         BOOL disc = YES;
 
-        [inv setArgument:&as atIndex:2];
-        NSUInteger idx = 3;
-        // 如果构造器带 target 参数
-        if (sig.numberOfArguments > 3 &&
-            [bn rangeOfString:@"target:"].location != NSNotFound) {
-            [inv setArgument:&tgt atIndex:3];
-            idx = 4;
-        }
-        // title
-        if (sig.numberOfArguments > idx) {
-            [inv setArgument:&title atIndex:idx];
-            idx++;
-        }
-        // rightValue
-        if (sig.numberOfArguments > idx) {
-            [inv setArgument:&right atIndex:idx];
-            idx++;
-        }
-        // accessoryType / WithDisclosureIndicator
-        if (sig.numberOfArguments > idx) {
-            if ([bn rangeOfString:@"accessoryType:"].location != NSNotFound) {
-                NSInteger at = 1; // UITableViewCellAccessoryDisclosureIndicator
+        NSUInteger idx = 2; // 0=self 1=_cmd
+        for (NSString *part in parts) {
+            if (idx >= isig.numberOfArguments) break;
+            NSString *p = [part lowercaseString];
+            if ([p isEqualToString:@"forsel"] || [p isEqualToString:@"sel"]) {
+                [inv setArgument:&as atIndex:idx];
+            } else if ([p isEqualToString:@"target"]) {
+                [inv setArgument:&tgt atIndex:idx];
+            } else if ([p isEqualToString:@"title"]) {
+                [inv setArgument:&title atIndex:idx];
+            } else if ([p isEqualToString:@"rightvalue"]) {
+                [inv setArgument:&right atIndex:idx];
+            } else if ([p isEqualToString:@"accessorytype"]) {
                 [inv setArgument:&at atIndex:idx];
-            } else {
+            } else if ([p isEqualToString:@"withdisclosureindicator"]) {
                 [inv setArgument:&disc atIndex:idx];
+            } else {
+                // imageName / image / 其他未知参数：填 nil
+                id nilv = nil;
+                [inv setArgument:&nilv atIndex:idx];
             }
             idx++;
         }
-        // 剩余参数（imageName 等）用 nil 填
-        while (sig.numberOfArguments > idx) {
+        // 兜底：若构造器有更多参数未覆盖，补 nil
+        while (isig.numberOfArguments > idx) {
             id nilv = nil;
             [inv setArgument:&nilv atIndex:idx];
             idx++;
@@ -440,15 +660,44 @@ static void WMInsertCell(id vc) {
 // ============================================================
 // 6. 微信设置页 hook（纯 runtime）
 // ============================================================
+//
+// 【重要：为什么不能直接用 class_getInstanceMethod + method_setImplementation】
+//   class_getInstanceMethod 会沿继承链往上找。如果 SettingViewController
+//   自己并没有实现 viewDidLoad（而是从父类继承的），直接 setImplementation
+//   会把 UIViewController 或某个中间基类的实现改掉 —— 结果是**整个微信里
+//   所有页面**的 viewDidLoad 都被替换，既可能崩溃，也会出现莫名其妙的
+//   入口重复插入。
+//   正确做法：只 hook「该类自己实现的方法」；若该类未实现，则用
+//   class_addMethod 在该类上新增一个方法并转发给父类实现。
+// ============================================================
 
-// 保存原始实现
-static IMP g_origViewDidLoad = NULL;
-static IMP g_origViewWillAppear = NULL;
+// 保存原始实现（按类名分别保存，避免多个类互相覆盖）
+static NSMutableDictionary *g_origVdl = nil;   // clsName -> NSValue(IMP)
+static NSMutableDictionary *g_origVwa = nil;   // clsName -> NSValue(IMP)
+
+static void *WMOrigIMP(NSMutableDictionary *d, NSString *clsName) {
+    if (!d) return NULL;
+    NSValue *v = d[clsName];
+    return v ? (void *)[v pointerValue] : NULL;
+}
+
+// 判断某个类是否「自己」实现了某方法（而不是继承来的）
+static BOOL WMClassImplements(Class cls, SEL sel) {
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == sel) { found = YES; break; }
+    }
+    if (methods) free(methods);
+    return found;
+}
 
 // 被替换的 viewDidLoad
 static void WMViewDidLoad(id self, SEL _cmd) {
-    if (g_origViewDidLoad)
-        ((void (*)(id, SEL))g_origViewDidLoad)(self, _cmd);
+    NSString *cn = NSStringFromClass([self class]);
+    void *orig = WMOrigIMP(g_origVdl, cn);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
     // 延后一点，等微信把 tableViewManager 准备好
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ WMInsertCell(self); });
@@ -456,8 +705,9 @@ static void WMViewDidLoad(id self, SEL _cmd) {
 
 // 被替换的 viewWillAppear:
 static void WMViewWillAppear(id self, SEL _cmd, BOOL a) {
-    if (g_origViewWillAppear)
-        ((void (*)(id, SEL, BOOL))g_origViewWillAppear)(self, _cmd, a);
+    NSString *cn = NSStringFromClass([self class]);
+    void *orig = WMOrigIMP(g_origVwa, cn);
+    if (orig) ((void (*)(id, SEL, BOOL))orig)(self, _cmd, a);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ WMInsertCell(self); });
 }
@@ -467,19 +717,39 @@ static void WMHookSettingsClass(NSString *clsName) {
     Class cls = NSClassFromString(clsName);
     if (!cls) { WMLog(@"class %@ not found", clsName); return; }
 
+    if (!g_origVdl) g_origVdl = [NSMutableDictionary dictionary];
+    if (!g_origVwa) g_origVwa = [NSMutableDictionary dictionary];
+
     SEL vdl = NSSelectorFromString(@"viewDidLoad");
     SEL vwa = NSSelectorFromString(@"viewWillAppear:");
 
-    // 只有当该类自己（或其父类链上）实现了目标方法时才 hook
-    Method m1 = class_getInstanceMethod(cls, vdl);
-    if (m1) {
-        g_origViewDidLoad = method_setImplementation(m1, (IMP)WMViewDidLoad);
-        WMLog(@"hooked %@ viewDidLoad", clsName);
+    // ---- viewDidLoad ----
+    if (WMClassImplements(cls, vdl)) {
+        Method m = class_getInstanceMethod(cls, vdl);
+        if (m) {
+            IMP old = method_setImplementation(m, (IMP)WMViewDidLoad);
+            if (old) g_origVdl[clsName] = [NSValue valueWithPointer:old];
+            WMLog(@"hooked %@ viewDidLoad (own impl)", clsName);
+        }
+    } else {
+        // 该类未自己实现：用 class_addMethod 在本类新增并转发给父类
+        WMAddMethod(cls, vdl, (IMP)WMViewDidLoad, "v@:");
+        g_origVdl[clsName] = [NSValue valueWithPointer:NULL];
+        WMLog(@"hooked %@ viewDidLoad (added, inherit)", clsName);
     }
-    Method m2 = class_getInstanceMethod(cls, vwa);
-    if (m2) {
-        g_origViewWillAppear = method_setImplementation(m2, (IMP)WMViewWillAppear);
-        WMLog(@"hooked %@ viewWillAppear:", clsName);
+
+    // ---- viewWillAppear: ----
+    if (WMClassImplements(cls, vwa)) {
+        Method m = class_getInstanceMethod(cls, vwa);
+        if (m) {
+            IMP old = method_setImplementation(m, (IMP)WMViewWillAppear);
+            if (old) g_origVwa[clsName] = [NSValue valueWithPointer:old];
+            WMLog(@"hooked %@ viewWillAppear: (own impl)", clsName);
+        }
+    } else {
+        WMAddMethod(cls, vwa, (IMP)WMViewWillAppear, "v@:B");
+        g_origVwa[clsName] = [NSValue valueWithPointer:NULL];
+        WMLog(@"hooked %@ viewWillAppear: (added, inherit)", clsName);
     }
 }
 
@@ -495,6 +765,83 @@ static void WMInstall(void) {
 }
 
 // ============================================================
+// 6b. 运行时自动发现设置页类（解决「入口不出现」）
+// ============================================================
+//
+// 微信每个版本的设置页类名都可能不同（SettingViewController /
+// NewSettingViewController / MoreViewController / WCSettingsViewController ...），
+// 静态候选只有 3 个，命中率不可靠。
+// 这里的办法：遍历进程里已注册的所有类，找「类名含 Setting/More/Pref」
+// 且「自己实现了 tableViewManager 相关方法」的 UIViewController 子类。
+// 命中即 hook，并记录下来，用户可在诊断页看到实际命中了哪个类。
+// ============================================================
+
+// 判断一个类是否是「微信表格设置页」：自己实现了 tableViewManager /
+// _tableViewManager 之一（这是微信设置页的标志性特征）
+static BOOL WMLooksLikeSettingsVC(Class cls) {
+    if (!cls) return NO;
+    Class superCls = class_getSuperclass(cls);
+    while (superCls) {
+        if (superCls == [UIViewController class]) break;
+        superCls = class_getSuperclass(superCls);
+    }
+    if (!superCls) return NO;   // 不是 UIViewController 子类
+
+    // 特征 1：自己实现了 tableViewManager 方法
+    if (WMClassImplements(cls, NSSelectorFromString(@"tableViewManager"))) return YES;
+    // 特征 2：自己声明了 _tableViewManager / tableViewManager 实例变量
+    if (class_getInstanceVariable(cls, "_tableViewManager")) return YES;
+    if (class_getInstanceVariable(cls, "tableViewManager")) return YES;
+    return NO;
+}
+
+static void WMScanForSettingsClasses(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_foundClasses = [NSMutableArray array];
+
+        int count = objc_getClassList(NULL, 0);
+        if (count <= 0) return;
+        Class *classes = (Class *)malloc(sizeof(Class) * (size_t)count);
+        if (!classes) return;
+        count = objc_getClassList(classes, count);
+
+        NSMutableArray *hits = [NSMutableArray array];
+        for (int i = 0; i < count; i++) {
+            Class cls = classes[i];
+            // 跳过元类
+            if (class_isMetaClass(cls)) continue;
+            NSString *name = NSStringFromClass(cls);
+            if (!name.length) continue;
+            // 名称启发式：含 Setting / More / Pref / Config
+            BOOL nameHit = NO;
+            for (NSString *kw in @[@"Setting", @"More", @"Pref", @"Config"]) {
+                if ([name rangeOfString:kw options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    nameHit = YES; break;
+                }
+            }
+            if (!nameHit) continue;
+            if (!WMLooksLikeSettingsVC(cls)) continue;
+            [hits addObject:name];
+        }
+        free(classes);
+
+        // 静态候选优先在前，其余按名称排序保证稳定
+        NSArray *cands = @[@"SettingViewController", @"NewSettingViewController", @"MoreViewController"];
+        NSMutableArray *ordered = [NSMutableArray array];
+        for (NSString *c in cands) if ([hits containsObject:c]) [ordered addObject:c];
+        for (NSString *h in hits)
+            if (![ordered containsObject:h]) [ordered addObject:h];
+
+        for (NSString *n in ordered) {
+            WMHookSettingsClass(n);
+            [g_foundClasses addObject:n];
+        }
+        WMLog(@"scanned %d classes, settings candidates = %@", count, ordered);
+    });
+}
+
+// ============================================================
 // 7. 启动
 // ============================================================
 __attribute__((constructor))
@@ -502,12 +849,14 @@ static void WMLoader(void) {
     @autoreleasepool {
         WMLog(@"=== WeChatMerged loaded (Theos, no substrate) ===");
         WMWriteConf(WMReadConf());
+        WMInvalidateConf();
         WMSetupPrivacy();
+
         // 微信的类在主二进制里，ctor 阶段可能还没注册，延迟后再 hook
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ WMInstall(); });
+                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
         // 再兜底一次
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ WMInstall(); });
+                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
     }
 }

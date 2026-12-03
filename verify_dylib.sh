@@ -94,6 +94,56 @@ echo "[5] 部署目标"
 "$OBJDUMP" -p "$D" 2>/dev/null | grep -E "minos|sdk" | sed 's/^/    /'
 echo
 
+# --- 6. 代码签名逐页哈希校验（Python 内核，最权威）---
+echo "[6] 代码签名逐页哈希校验"
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$D" <<'PYEOF'
+import struct, hashlib, sys
+p = sys.argv[1]
+data = open(p, 'rb').read()
+if struct.unpack('<I', data[:4])[0] != 0xfeedfacf:
+    print("    [失败] 不是 64 位 Mach-O"); sys.exit(1)
+ncmds = struct.unpack('<I', data[16:20])[0]
+off = 32; sig_off = sig_sz = None
+for _ in range(ncmds):
+    cmd, cmdsize = struct.unpack('<II', data[off:off+8])
+    if cmd == 0x1d:  # LC_CODE_SIGNATURE
+        sig_off, sig_sz = struct.unpack('<II', data[off+8:off+16])
+    off += cmdsize
+if sig_off is None:
+    print("    [失败] 无 LC_CODE_SIGNATURE"); sys.exit(1)
+blob = data[sig_off:sig_off+sig_sz]
+cd_off = None
+for i in range(len(blob)-4):
+    if blob[i:i+4] == b'\xfa\xde\x0c\x02':
+        cd_off = i; break
+if cd_off is None:
+    print("    [失败] 无 CodeDirectory"); sys.exit(1)
+cd = blob[cd_off:]
+f = struct.unpack('>IIIIIIIII', cd[:36])
+hashOffset, identOffset, nCodeSlots, codeLimit = f[4], f[5], f[7], f[8]
+hashSize, hashType, pageLog2 = cd[36], cd[37], cd[39]
+pageSize = 1 << pageLog2
+ident = cd[identOffset:identOffset+64].split(b'\0')[0].decode(errors='replace')
+H = (lambda b: hashlib.sha256(b).digest()) if hashType == 2 else (lambda b: hashlib.sha1(b).digest())
+bad = []
+for i in range(nCodeSlots):
+    s = i*pageSize; e = min(s+pageSize, codeLimit)
+    if H(data[s:e]) != cd[hashOffset+i*hashSize:hashOffset+(i+1)*hashSize]:
+        bad.append(i)
+print(f"    ident={ident}  算法={'SHA256' if hashType==2 else 'SHA1'}  页大小={pageSize}")
+print(f"    共 {nCodeSlots} 页，代码长度 {codeLimit} 字节")
+if bad:
+    print(f"    [失败] 第 {bad} 页哈希不匹配")
+    sys.exit(1)
+print(f"    [OK] {nCodeSlots}/{nCodeSlots} 页哈希全部匹配")
+PYEOF
+  if [ $? -ne 0 ]; then FAIL=1; fi
+else
+  echo "    (跳过：系统无 python3)"
+fi
+echo
+
 if [ "$FAIL" -eq 0 ]; then
   echo ">>> 自检通过：可导入 TrollFools 注入微信"
 else
