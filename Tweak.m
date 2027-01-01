@@ -59,6 +59,8 @@ static NSArray *WMFeatures(void) {
         @{ @"key": @"privacy",     @"label": @"隐私防护",         @"desc": @"拦截插件后台上报 / IDFA（默认开）" },
         @{ @"key": @"fab",         @"label": @"悬浮球入口",       @"desc": @"右下角小圆点，任何页面都能打开面板" },
         @{ @"key": @"entryHook",   @"label": @"设置页入口",       @"desc": @"在指定页面插入「整合插件」入口（改设置后需重启微信）" },
+        @{ @"key": @"doutuFab",    @"label": @"悬浮斗图入口",     @"desc": @"悬浮「斗」按钮，点按打开斗图表情（需同时注入 DouTu）" },
+        @{ @"key": @"doutuHideBar",@"label": @"隐藏输入栏斗图标", @"desc": @"去掉输入框右侧「斗」图标并回收占位（需同时注入 DouTu）" },
     ];
 }
 
@@ -1876,6 +1878,236 @@ static void WMShowDiagnosticAttempt(int depth) {
 }
 
 // ============================================================
+// 6.5 斗图悬浮入口
+// ------------------------------------------------------------
+//  需求：取消 DouTu 在输入框右侧的「斗」图标并回收其占位，
+//        改用一个可拖动的悬浮「斗」按钮，功能与原图标完全一致。
+//
+//  原理（不依赖 Substrate，也不改 DouTu 二进制）：
+//    DouTu 注入后，会在微信输入栏类上用 class_addMethod 挂上
+//      - doutuButton        （懒加载创建并关联那个「斗」按钮）
+//      - doutuAction        （按钮点击动作 → 打开表情面板）
+//      - showDoutuExpressionView:keyword:
+//    本模块只做两件事：
+//      1) 把 doutuButton 的 getter 换成「开关门」：开启隐藏时返回 nil。
+//         DouTu 自己的布局代码拿不到按钮 → 既不创建图标，也不为它留位置
+//         （这就是「取消图标 + 取消占位」，借 DouTu 自身的布局逻辑实现）。
+//      2) 在 keyWindow 上加一个悬浮「斗」按钮，点按后对当前聊天输入栏
+//         实例调用同一个 doutuAction → 与原图标功能一致。
+//
+//  前提：DouTu 与本插件同时注入（TrollFools 支持多 dylib）。
+//        未注入 DouTu / 不在聊天页时，悬浮按钮会给出提示而不是崩溃。
+// ============================================================
+
+static Class   g_doutuBarClass = nil;     // DouTu 挂 doutuButton/doutuAction 的输入栏类
+static UIButton *g_doutuFab = nil;
+static CGPoint g_doutuFabOffset = {0, 0};
+static BOOL    g_doutuFabMoved = NO;
+static IMP     g_doutuBtnOrig = NULL;     // doutuButton 原始 getter
+static BOOL    g_doutuBtnHooked = NO;
+
+// 找到 DouTu 的输入栏类：同时拥有 doutuButton + doutuAction 实例方法的 UIView 子类。
+static Class WMDoutuBarClass(void) {
+    if (g_doutuBarClass) return g_doutuBarClass;
+    unsigned int n = 0;
+    Class *list = objc_copyClassList(&n);
+    if (!list) return nil;
+    SEL selBtn = @selector(doutuButton);
+    SEL selAct = @selector(doutuAction);
+    for (unsigned int i = 0; i < n; i++) {
+        Class c = list[i];
+        if (!class_getInstanceMethod(c, selBtn)) continue;
+        if (!class_getInstanceMethod(c, selAct)) continue;
+        Class sup = c; BOOL isView = NO;
+        while (sup) { if (sup == [UIView class]) { isView = YES; break; } sup = class_getSuperclass(sup); }
+        if (!isView) continue;
+        g_doutuBarClass = c;
+        break;
+    }
+    free(list);
+    if (g_doutuBarClass) WMLog(@"doutu bar class = %@", NSStringFromClass(g_doutuBarClass));
+    return g_doutuBarClass;
+}
+
+// 遍历视图树（找到即停）
+static void WMDoutuWalkViews(UIView *v, UIView **found, Class barCls) {
+    if (!v || *found) return;
+    if ((barCls && [v isKindOfClass:barCls]) || [v respondsToSelector:@selector(doutuAction)]) {
+        *found = v; return;
+    }
+    for (UIView *s in v.subviews) {
+        WMDoutuWalkViews(s, found, barCls);
+        if (*found) return;
+    }
+}
+
+// 取当前聊天输入栏实例
+static UIView *WMDoutuFindBar(void) {
+    UIWindow *w = WMKeyWindow();
+    if (!w) return nil;
+    UIView *found = nil;
+    WMDoutuWalkViews(w, &found, WMDoutuBarClass());
+    return found;
+}
+
+// 轻提示
+static void WMDoutuToast(NSString *msg) {
+    UIWindow *w = WMKeyWindow();
+    if (!w) return;
+    UILabel *l = [[UILabel alloc] init];
+    l.text = msg;
+    l.textColor = [UIColor whiteColor];
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.8];
+    l.font = [UIFont systemFontOfSize:13];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.numberOfLines = 0;
+    l.layer.cornerRadius = 8; l.layer.masksToBounds = YES;
+    CGFloat mw = w.bounds.size.width - 60;
+    CGSize sz = [msg boundingRectWithSize:CGSizeMake(mw - 24, 200)
+                                  options:NSStringDrawingUsesLineFragmentOrigin
+                               attributes:@{NSFontAttributeName: l.font} context:nil].size;
+    l.frame = CGRectMake(0, 0, sz.width + 24, sz.height + 16);
+    l.center = CGPointMake(w.bounds.size.width / 2, w.bounds.size.height - 140);
+    l.layer.zPosition = 100000;
+    [w addSubview:l];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [l removeFromSuperview]; });
+}
+
+// 悬浮「斗」按钮点按 → 调用与原图标相同的 doutuAction
+static void WMDoutuOpenPanel(void) {
+    @try {
+        UIView *bar = WMDoutuFindBar();
+        if (bar && [bar respondsToSelector:@selector(doutuAction)]) {
+            [bar performSelector:@selector(doutuAction)];
+            WMLog(@"doutu floating: doutuAction on %@", NSStringFromClass([bar class]));
+            return;
+        }
+        UIViewController *top = WMTopViewController();
+        if ([top respondsToSelector:@selector(showDoutuExpressionView:keyword:)]) {
+            [top performSelector:@selector(showDoutuExpressionView:keyword:)
+                      withObject:nil withObject:@""];
+            return;
+        }
+        WMDoutuToast(@"未找到斗图入口：请先进入聊天页，且需同时注入 DouTu");
+    } @catch (NSException *e) {
+        WMLog(@"doutu open fail: %@", e.reason);
+        WMDoutuToast(@"斗图入口调用失败（微信版本可能不兼容）");
+    }
+}
+
+@interface WMDoutuFabTarget : NSObject
++ (instancetype)shared;
+@end
+@implementation WMDoutuFabTarget
++ (instancetype)shared { static WMDoutuFabTarget *i; static dispatch_once_t o;
+    dispatch_once(&o, ^{ i = [[WMDoutuFabTarget alloc] init]; }); return i; }
+- (void)wmDoutuFabGesture:(UILongPressGestureRecognizer *)g {
+    UIView *v = g.view;
+    if (!v.superview) return;
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan: {
+            CGPoint p = [g locationInView:v.superview];
+            g_doutuFabOffset = CGPointMake(v.center.x - p.x, v.center.y - p.y);
+            g_doutuFabMoved = NO;
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            CGPoint p = [g locationInView:v.superview];
+            v.center = CGPointMake(p.x + g_doutuFabOffset.x, p.y + g_doutuFabOffset.y);
+            g_doutuFabMoved = YES;
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+            if (!g_doutuFabMoved) WMDoutuOpenPanel();
+            g_doutuFabMoved = NO;
+            break;
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            g_doutuFabMoved = NO;
+            break;
+        default: break;
+    }
+}
+@end
+
+static void WMDoutuInstallFab(void) {
+    if (!WMFeatureOn(@"doutuFab")) {
+        if (g_doutuFab) { [g_doutuFab removeFromSuperview]; g_doutuFab = nil; }
+        return;
+    }
+    UIWindow *w = WMKeyWindow();
+    if (!w) return;
+    if (g_doutuFab) { if (g_doutuFab.superview != w) [w addSubview:g_doutuFab]; return; }
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.bounds = CGRectMake(0, 0, 48, 48);
+    b.center = CGPointMake(w.bounds.size.width - 40, w.bounds.size.height - 240);
+    b.backgroundColor = [UIColor colorWithRed:0.95 green:0.45 blue:0.10 alpha:0.90];
+    b.layer.cornerRadius = 24; b.layer.masksToBounds = YES; b.layer.zPosition = 99999;
+    [b setTitle:@"斗" forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:20];
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:[WMDoutuFabTarget shared]
+                                                     action:@selector(wmDoutuFabGesture:)];
+    lp.minimumPressDuration = 0.18;
+    [b addGestureRecognizer:lp];
+    [w addSubview:b];
+    g_doutuFab = b;
+    WMLog(@"doutu fab installed");
+}
+
+// doutuButton getter 的「开关门」：隐藏时返回 nil（DouTu 布局据此不建图标、不留占位）
+static id WMDoutuBtnGate(id self, SEL _cmd) {
+    if (WMFeatureOn(@"doutuHideBar")) return nil;
+    if (g_doutuBtnOrig) return ((id (*)(id, SEL))g_doutuBtnOrig)(self, _cmd);
+    return nil;
+}
+
+static void WMDoutuHideBar(void) {
+#ifdef WM_SAFE_MODE
+    return;   // 安全版不 hook 任何微信类方法（仅保留悬浮斗按钮）
+#endif
+    if (!WMFeatureOn(@"doutuHideBar")) return;
+    Class c = WMDoutuBarClass();
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, @selector(doutuButton));
+    if (!m) return;
+    if (!g_doutuBtnHooked) {
+        g_doutuBtnOrig = method_setImplementation(m, (IMP)WMDoutuBtnGate);
+        g_doutuBtnHooked = YES;
+        WMLog(@"doutu doutuButton getter gated (hide bar button + reclaim space)");
+    }
+    // 清理在本 hook 生效前已经创建出来的按钮（用原始 getter 取一次再移除）
+    UIWindow *w = WMKeyWindow();
+    if (!w || !g_doutuBtnOrig) return;
+    // 遍历所有输入栏实例（不止第一个）
+    void (^clean)(UIView *) = ^(UIView *v) {
+        if (![v isKindOfClass:c]) return;
+        @try {
+            id b = ((id (*)(id, SEL))g_doutuBtnOrig)(v, @selector(doutuButton));
+            if ([b isKindOfClass:[UIView class]]) {
+                [(UIView *)b setHidden:YES];
+                [(UIView *)b removeFromSuperview];
+            }
+        } @catch (NSException *e) {}
+    };
+    // 简单递归遍历
+    __block void (^walk)(UIView *) = nil;
+    walk = ^(UIView *v) {
+        if (!v) return;
+        clean(v);
+        for (UIView *s in v.subviews) walk(s);
+    };
+    walk(w);
+}
+
+static void WMDoutuInstall(void) {
+    WMDoutuHideBar();
+    WMDoutuInstallFab();
+}
+
+// ============================================================
 // 7. 启动
 // ============================================================
 __attribute__((constructor))
@@ -1897,13 +2129,15 @@ static void WMLoader(void) {
                        dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
         // 再兜底两次（微信启动慢时类注册完得晚）
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); WMSetupFeatures(); });
+                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); WMSetupFeatures(); WMDoutuInstall(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); });
+                       dispatch_get_main_queue(), ^{ WMInstall(); WMScanForSettingsClasses(); WMDoutuInstall(); });
 
         // ---- 兜底入口：悬浮球 + 诊断弹窗（不依赖微信内部类结构）----
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMInstallFab(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ WMDoutuInstall(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMShowDiagnostic(); });
 
@@ -1912,6 +2146,6 @@ static void WMLoader(void) {
             addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *n) { WMInstallFab(); }];
+                    usingBlock:^(NSNotification *n) { WMInstallFab(); WMDoutuInstall(); }];
     }
 }
