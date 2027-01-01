@@ -1733,6 +1733,47 @@ static void WMOpenPanel(void) {
 static UIButton *g_fab = nil;
 static CGPoint g_fabOffset = {0, 0};
 static BOOL g_fabMoved = NO;
+static BOOL g_fabDragging = NO;
+
+// 折叠屏/多窗口：定位到"当前顶层 VC 所在的 window"，不一定是 key window。
+static UIWindow *WMAnchorWindow(void) {
+    UIViewController *top = WMTopViewController();
+    if (top && top.view.window) return top.view.window;
+    return WMKeyWindow();
+}
+
+// 把悬浮球放回右下角（避开安全区）。拖动中跳过。
+static void WMPlaceFabInWindow(UIButton *b, CGFloat size, CGFloat margin) {
+    if (!b || !b.window) return;
+    UIWindow *w = b.window;
+    if (w.bounds.size.width <= 0 || w.bounds.size.height <= 0) return;
+    b.center = CGPointMake(w.bounds.size.width - size - margin - size / 2.0,
+                           w.bounds.size.height - size - margin - size / 2.0);
+}
+
+// 重新锚定到正确 window 并归位：window 变了就挪到新 window；同一 window 仅在
+// 被拖出/超出边界时才修正，避免打断用户拖动。折叠屏展开/旋转/窗口切换会走这里。
+static void WMReAnchorFab(void) {
+    if (!g_fab || !g_fab.window) return;
+    if (g_fabDragging) return;
+    UIWindow *anchor = WMAnchorWindow();
+    if (!anchor) return;
+    if (g_fab.window != anchor) {
+        [anchor addSubview:g_fab];
+        WMPlaceFabInWindow(g_fab, 48, 12);
+        WMLog(@"fab re-anchored to %@", anchor.description);
+        return;
+    }
+    UIWindow *w = anchor;
+    CGFloat m = 12, s = 48;
+    CGFloat minX = s / 2.0 + m, maxX = w.bounds.size.width - s / 2.0 - m;
+    CGFloat minY = s / 2.0 + m, maxY = w.bounds.size.height - s / 2.0 - m;
+    if (g_fab.center.x < minX || g_fab.center.x > maxX ||
+        g_fab.center.y < minY || g_fab.center.y > maxY) {
+        WMPlaceFabInWindow(g_fab, s, m);
+        WMLog(@"fab repositioned (out of bounds)");
+    }
+}
 
 @interface WMFabTarget : NSObject
 + (instancetype)shared;
@@ -1750,6 +1791,7 @@ static BOOL g_fabMoved = NO;
             CGPoint p = [g locationInView:v.superview];
             g_fabOffset = CGPointMake(v.center.x - p.x, v.center.y - p.y);
             g_fabMoved = NO;
+            g_fabDragging = YES;
             break;
         }
         case UIGestureRecognizerStateChanged: {
@@ -1761,11 +1803,13 @@ static BOOL g_fabMoved = NO;
         case UIGestureRecognizerStateEnded: {
             if (!g_fabMoved) WMOpenPanel();
             g_fabMoved = NO;
+            g_fabDragging = NO;
             break;
         }
         case UIGestureRecognizerStateCancelled:
         case UIGestureRecognizerStateFailed:
             g_fabMoved = NO;
+            g_fabDragging = NO;
             break;
         default: break;
     }
@@ -1773,19 +1817,22 @@ static BOOL g_fabMoved = NO;
 @end
 
 static void WMInstallFab(void) {
-    if (!WMFeatureOn(@"fab")) { if (g_fab) { [g_fab removeFromSuperview]; g_fab = nil; } return; }    UIWindow *w = WMKeyWindow();
+    if (!WMFeatureOn(@"fab")) { if (g_fab) { [g_fab removeFromSuperview]; g_fab = nil; } return; }
+    UIWindow *w = WMAnchorWindow();
     if (!w) return;
     if (g_fab) {
         if (g_fab.superview != w) [w addSubview:g_fab];
+        g_fab.layer.zPosition = 999999;
+        WMPlaceFabInWindow(g_fab, 48, 12);
         return;
     }
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.bounds = CGRectMake(0, 0, 48, 48);
-    b.center = CGPointMake(w.bounds.size.width - 40, w.bounds.size.height - 180);
     b.backgroundColor = [UIColor colorWithRed:0.10 green:0.58 blue:0.90 alpha:0.88];
     b.layer.cornerRadius = 24;
     b.layer.masksToBounds = YES;
-    b.layer.zPosition = 99999;
+    b.layer.zPosition = 999999;
+    b.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     [b setTitle:@"插件" forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont systemFontOfSize:13];
@@ -1796,6 +1843,7 @@ static void WMInstallFab(void) {
     [b addGestureRecognizer:lp];
     [w addSubview:b];
     g_fab = b;
+    WMPlaceFabInWindow(g_fab, 48, 12);
     WMLog(@"fab installed");
 }
 
@@ -1923,7 +1971,8 @@ static void WMDoutuWalkViews(UIView *v, UIView **found, Class barCls) {
 
 // 取当前聊天输入栏实例（顺带缓存其类，供隐藏图标用）
 static UIView *WMDoutuFindBar(void) {
-    UIWindow *w = WMKeyWindow();
+    UIWindow *w = WMAnchorWindow();
+    if (!w) w = WMKeyWindow();
     if (!w) return nil;
     UIView *found = nil;
     WMDoutuWalkViews(w, &found, g_doutuBarClass);
@@ -1936,7 +1985,8 @@ static UIView *WMDoutuFindBar(void) {
 
 // 轻提示
 static void WMDoutuToast(NSString *msg) {
-    UIWindow *w = WMKeyWindow();
+    UIWindow *w = WMAnchorWindow();
+    if (!w) w = WMKeyWindow();
     if (!w) return;
     UILabel *l = [[UILabel alloc] init];
     l.text = msg;
@@ -2019,14 +2069,19 @@ static void WMDoutuInstallFab(void) {
         if (g_doutuFab) { [g_doutuFab removeFromSuperview]; g_doutuFab = nil; }
         return;
     }
-    UIWindow *w = WMKeyWindow();
+    UIWindow *w = WMAnchorWindow();
     if (!w) return;
-    if (g_doutuFab) { if (g_doutuFab.superview != w) [w addSubview:g_doutuFab]; return; }
+    if (g_doutuFab) {
+        if (g_doutuFab.superview != w) [w addSubview:g_doutuFab];
+        g_doutuFab.layer.zPosition = 999999;
+        WMPlaceFabInWindow(g_doutuFab, 48, 12);
+        return;
+    }
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.bounds = CGRectMake(0, 0, 48, 48);
-    b.center = CGPointMake(w.bounds.size.width - 40, w.bounds.size.height - 240);
     b.backgroundColor = [UIColor colorWithRed:0.95 green:0.45 blue:0.10 alpha:0.90];
-    b.layer.cornerRadius = 24; b.layer.masksToBounds = YES; b.layer.zPosition = 99999;
+    b.layer.cornerRadius = 24; b.layer.masksToBounds = YES; b.layer.zPosition = 999999;
+    b.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
     [b setTitle:@"斗" forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont boldSystemFontOfSize:20];
@@ -2037,6 +2092,7 @@ static void WMDoutuInstallFab(void) {
     [b addGestureRecognizer:lp];
     [w addSubview:b];
     g_doutuFab = b;
+    WMPlaceFabInWindow(g_doutuFab, 48, 12);
     WMLog(@"doutu fab installed");
 }
 
@@ -2133,6 +2189,14 @@ static void WMLoader(void) {
                        dispatch_get_main_queue(), ^{ WMInstallFab(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMDoutuInstall(); });
+        // 折叠屏/多窗口：窗口切换、折叠展开、旋转后把球挪到正确的 window/位置
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            static NSTimer *rf = nil;
+            if (!rf) rf = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t){
+                WMInstallFab(); WMDoutuInstallFab(); WMReAnchorFab();
+            }];
+        });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMShowDiagnostic(); });
 
