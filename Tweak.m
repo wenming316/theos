@@ -1764,6 +1764,8 @@ static void WMClampFabInWindow(UIButton *b, CGFloat size) {
                           MIN(MAX(b.center.y, minY), maxY));
 }
 
+static UIButton *g_doutuFab = nil;   // 定义放在此（WMEnsureFabOnTop 之前）
+
 // 把两个悬浮球强制放到当前 window 的最顶层（zPosition + bringSubviewToFront），
 // 解决"微信划出再打开后球被压到下层、点不到"的问题。
 static void WMEnsureFabOnTop(void) {
