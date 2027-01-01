@@ -1751,6 +1751,19 @@ static void WMPlaceFabInWindow(UIButton *b, CGFloat size, CGFloat margin) {
                            w.bounds.size.height - size - margin - size / 2.0);
 }
 
+// 限位但不拉回：只把球夹在 window 边界内（可放到任意角落/位置，不强制右下角）
+static void WMClampFabInWindow(UIButton *b, CGFloat size) {
+    if (!b || !b.window) return;
+    UIWindow *w = b.window;
+    CGFloat m = 12, half = size / 2.0;
+    CGFloat minX = half + m, maxX = w.bounds.size.width - half - m;
+    CGFloat minY = half + m, maxY = w.bounds.size.height - half - m;
+    if (maxX < minX) { minX = maxX = w.bounds.size.width / 2.0; }
+    if (maxY < minY) { minY = maxY = w.bounds.size.height / 2.0; }
+    b.center = CGPointMake(MIN(MAX(b.center.x, minX), maxX),
+                          MIN(MAX(b.center.y, minY), maxY));
+}
+
 // 重新锚定到正确 window 并归位：window 变了就挪到新 window；同一 window 仅在
 // 被拖出/超出边界时才修正，避免打断用户拖动。折叠屏展开/旋转/窗口切换会走这里。
 static void WMReAnchorFab(void) {
@@ -1770,8 +1783,8 @@ static void WMReAnchorFab(void) {
     CGFloat minY = s / 2.0 + m, maxY = w.bounds.size.height - s / 2.0 - m;
     if (g_fab.center.x < minX || g_fab.center.x > maxX ||
         g_fab.center.y < minY || g_fab.center.y > maxY) {
-        WMPlaceFabInWindow(g_fab, s, m);
-        WMLog(@"fab repositioned (out of bounds)");
+        WMClampFabInWindow(g_fab, s);
+        WMLog(@"fab clamped (out of bounds)");
     }
 }
 
@@ -1823,7 +1836,8 @@ static void WMInstallFab(void) {
     if (g_fab) {
         if (g_fab.superview != w) [w addSubview:g_fab];
         g_fab.layer.zPosition = 999999;
-        WMPlaceFabInWindow(g_fab, 48, 12);
+        // 已存在的球只做限位，不拉回右下角
+        WMClampFabInWindow(g_fab, 48);
         return;
     }
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -2074,7 +2088,7 @@ static void WMDoutuInstallFab(void) {
     if (g_doutuFab) {
         if (g_doutuFab.superview != w) [w addSubview:g_doutuFab];
         g_doutuFab.layer.zPosition = 999999;
-        WMPlaceFabInWindow(g_doutuFab, 48, 12);
+        WMClampFabInWindow(g_doutuFab, 48);
         return;
     }
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -2092,7 +2106,7 @@ static void WMDoutuInstallFab(void) {
     [b addGestureRecognizer:lp];
     [w addSubview:b];
     g_doutuFab = b;
-    WMPlaceFabInWindow(g_doutuFab, 48, 12);
+    WMClampFabInWindow(g_doutuFab, 48);
     WMLog(@"doutu fab installed");
 }
 
@@ -2158,6 +2172,38 @@ static void WMDoutuInstall(void) {
 #endif
 }
 
+// 键盘/系统面板弹起时，把两个悬浮球抬到键盘上方，避免被遮挡
+static CGFloat g_kbLift = 0;
+static void WMApplyKeyboardLift(CGFloat delta) {
+    if (delta == 0) return;
+    if (g_fab) g_fab.center = CGPointMake(g_fab.center.x, g_fab.center.y + delta);
+    if (g_doutuFab) g_doutuFab.center = CGPointMake(g_doutuFab.center.x, g_doutuFab.center.y + delta);
+}
+static void WMKeyboardWillShow(NSNotification *n) {
+    NSDictionary *info = n.userInfo;
+    NSValue *v = info[UIKeyboardFrameEndUserInfoKey];
+    if (!v) return;
+    CGRect kb = [v CGRectValue];
+    UIWindow *w = WMAnchorWindow(); if (!w) w = WMKeyWindow(); if (!w) return;
+    CGRect kbInWin = [w convertRect:kb fromWindow:nil];
+    CGFloat kbTop = kbInWin.origin.y;
+    CGFloat visibleBottom = kbTop - 12;
+    CGFloat target = visibleBottom - 24; // ball center 目标 Y（球半径 24 + 边距）
+    // 只在键盘真的把球挡住时才抬
+    CGFloat lift = 0;
+    if (g_fab && g_fab.center.y > target) lift = g_fab.center.y - target;
+    if (g_doutuFab && g_doutuFab.center.y > target) {
+        CGFloat l2 = g_doutuFab.center.y - target;
+        if (l2 > lift) lift = l2;
+    }
+    if (lift <= 0) return;
+    WMApplyKeyboardLift(-lift);
+    g_kbLift = lift;
+}
+static void WMKeyboardWillHide(NSNotification *n) {
+    if (g_kbLift > 0) { WMApplyKeyboardLift(g_kbLift); g_kbLift = 0; }
+}
+
 // ============================================================
 // 7. 启动
 // ============================================================
@@ -2197,6 +2243,13 @@ static void WMLoader(void) {
                 WMInstallFab(); WMDoutuInstallFab(); WMReAnchorFab();
             }];
         });
+        // 键盘/系统面板弹起时把球抬到上方（被遮挡问题）
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillShowNotification
+                                                         object:nil queue:[NSOperationQueue mainQueue]
+                                                    usingBlock:^(NSNotification *n) { WMKeyboardWillShow(n); }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillHideNotification
+                                                         object:nil queue:[NSOperationQueue mainQueue]
+                                                    usingBlock:^(NSNotification *n) { WMKeyboardWillHide(n); }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ WMShowDiagnostic(); });
 
