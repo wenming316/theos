@@ -1764,6 +1764,19 @@ static void WMClampFabInWindow(UIButton *b, CGFloat size) {
                           MIN(MAX(b.center.y, minY), maxY));
 }
 
+// 把两个悬浮球强制放到当前 window 的最顶层（zPosition + bringSubviewToFront），
+// 解决"微信划出再打开后球被压到下层、点不到"的问题。
+static void WMEnsureFabOnTop(void) {
+    if (g_fabDragging) return;
+    UIWindow *w = WMAnchorWindow(); if (!w) w = WMKeyWindow(); if (!w) return;
+    for (UIButton *b in @[g_fab, g_doutuFab]) {
+        if (!b) continue;
+        if (b.superview != w) [w addSubview:b];
+        b.layer.zPosition = 999999;
+        [w bringSubviewToFront:b];
+    }
+}
+
 // 重新锚定到正确 window 并归位：window 变了就挪到新 window；同一 window 仅在
 // 被拖出/超出边界时才修正，避免打断用户拖动。折叠屏展开/旋转/窗口切换会走这里。
 static void WMReAnchorFab(void) {
@@ -2240,7 +2253,7 @@ static void WMLoader(void) {
                        dispatch_get_main_queue(), ^{
             static NSTimer *rf = nil;
             if (!rf) rf = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *t){
-                WMInstallFab(); WMDoutuInstallFab(); WMReAnchorFab();
+                WMInstallFab(); WMDoutuInstallFab(); WMReAnchorFab(); WMEnsureFabOnTop();
             }];
         });
         // 键盘/系统面板弹起时把球抬到上方（被遮挡问题）
@@ -2258,6 +2271,6 @@ static void WMLoader(void) {
             addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *n) { WMInstallFab(); WMDoutuInstall(); }];
+                    usingBlock:^(NSNotification *n) { WMInstallFab(); WMDoutuInstall(); WMEnsureFabOnTop(); }];
     }
 }
