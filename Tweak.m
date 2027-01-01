@@ -1906,28 +1906,8 @@ static BOOL    g_doutuFabMoved = NO;
 static IMP     g_doutuBtnOrig = NULL;     // doutuButton 原始 getter
 static BOOL    g_doutuBtnHooked = NO;
 
-// 找到 DouTu 的输入栏类：同时拥有 doutuButton + doutuAction 实例方法的 UIView 子类。
-static Class WMDoutuBarClass(void) {
-    if (g_doutuBarClass) return g_doutuBarClass;
-    unsigned int n = 0;
-    Class *list = objc_copyClassList(&n);
-    if (!list) return nil;
-    SEL selBtn = @selector(doutuButton);
-    SEL selAct = @selector(doutuAction);
-    for (unsigned int i = 0; i < n; i++) {
-        Class c = list[i];
-        if (!class_getInstanceMethod(c, selBtn)) continue;
-        if (!class_getInstanceMethod(c, selAct)) continue;
-        Class sup = c; BOOL isView = NO;
-        while (sup) { if (sup == [UIView class]) { isView = YES; break; } sup = class_getSuperclass(sup); }
-        if (!isView) continue;
-        g_doutuBarClass = c;
-        break;
-    }
-    free(list);
-    if (g_doutuBarClass) WMLog(@"doutu bar class = %@", NSStringFromClass(g_doutuBarClass));
-    return g_doutuBarClass;
-}
+// 输入栏类不做全量类扫描（对每个类调 class_getInstanceMethod 会在微信里触发闪退）。
+// 改为从当前视图树里发现活实例后再缓存其类 —— 只走 respondsToSelector，安全。
 
 // 遍历视图树（找到即停）
 static void WMDoutuWalkViews(UIView *v, UIView **found, Class barCls) {
@@ -1941,12 +1921,16 @@ static void WMDoutuWalkViews(UIView *v, UIView **found, Class barCls) {
     }
 }
 
-// 取当前聊天输入栏实例
+// 取当前聊天输入栏实例（顺带缓存其类，供隐藏图标用）
 static UIView *WMDoutuFindBar(void) {
     UIWindow *w = WMKeyWindow();
     if (!w) return nil;
     UIView *found = nil;
-    WMDoutuWalkViews(w, &found, WMDoutuBarClass());
+    WMDoutuWalkViews(w, &found, g_doutuBarClass);
+    if (found && !g_doutuBarClass) {
+        g_doutuBarClass = [found class];
+        WMLog(@"doutu bar class = %@", NSStringFromClass(g_doutuBarClass));
+    }
     return found;
 }
 
@@ -2063,19 +2047,23 @@ static id WMDoutuBtnGate(id self, SEL _cmd) {
     return nil;
 }
 
-// 递归清理输入栏上已创建的「斗」按钮（用 C 函数避免 block 自捕获 retain cycle）
+// 递归清理输入栏上已创建的「斗」按钮。
+// 通过 target/action(doutuAction) 或标题「斗」识别，不调用 DouTu 的 getter，避免触及其混淆代码。
 static void WMDoutuCleanWalk(UIView *v, Class c) {
     if (!v) return;
-    if ([v isKindOfClass:c] && g_doutuBtnOrig) {
+    if ([v isKindOfClass:c]) {
         @try {
-            id b = ((id (*)(id, SEL))g_doutuBtnOrig)(v, @selector(doutuButton));
-            if ([b isKindOfClass:[UIView class]]) {
-                [(UIView *)b setHidden:YES];
-                [(UIView *)b removeFromSuperview];
+            for (UIView *sub in [v.subviews copy]) {
+                if (![sub isKindOfClass:[UIButton class]]) continue;
+                UIButton *btn = (UIButton *)sub;
+                NSArray *acts = [btn actionsForTarget:v forControlEvent:UIControlEventTouchUpInside];
+                BOOL isDoutu = [acts containsObject:@"doutuAction"]
+                            || [btn.currentTitle isEqualToString:@"斗"];
+                if (isDoutu) { btn.hidden = YES; [btn removeFromSuperview]; }
             }
         } @catch (NSException *e) {}
     }
-    for (UIView *s in v.subviews) WMDoutuCleanWalk(s, c);
+    for (UIView *s in [v.subviews copy]) WMDoutuCleanWalk(s, c);
 }
 
 static void WMDoutuHideBar(void) {
@@ -2083,8 +2071,9 @@ static void WMDoutuHideBar(void) {
     return;   // 安全版不 hook 任何微信类方法（仅保留悬浮斗按钮）
 #endif
     if (!WMFeatureOn(@"doutuHideBar")) return;
-    Class c = WMDoutuBarClass();
-    if (!c) return;
+    WMDoutuFindBar();                 // 从视图树发现并缓存输入栏类（无全量扫描）
+    Class c = g_doutuBarClass;
+    if (!c) return;                   // 尚未进入聊天页，等下次重试
     Method m = class_getInstanceMethod(c, @selector(doutuButton));
     if (!m) return;
     if (!g_doutuBtnHooked) {
@@ -2092,15 +2081,25 @@ static void WMDoutuHideBar(void) {
         g_doutuBtnHooked = YES;
         WMLog(@"doutu doutuButton getter gated (hide bar button + reclaim space)");
     }
-    // 清理在本 hook 生效前已经创建出来的按钮（用原始 getter 取一次再移除）
+    // 清理在本 hook 生效前已经创建出来的按钮
     UIWindow *w = WMKeyWindow();
-    if (!w || !g_doutuBtnOrig) return;
+    if (!w) return;
     WMDoutuCleanWalk(w, c);
 }
 
+static NSTimer *g_doutuRetryTimer = nil;
 static void WMDoutuInstall(void) {
     WMDoutuHideBar();
     WMDoutuInstallFab();
+#ifndef WM_SAFE_MODE
+    // 启动时用户可能还在聊天列表（没有输入栏实例）。轮询直到进聊天页装上 getter 门为止。
+    if (!g_doutuBtnHooked && !g_doutuRetryTimer && WMFeatureOn(@"doutuHideBar")) {
+        g_doutuRetryTimer = [NSTimer scheduledTimerWithTimeInterval:2.5 repeats:YES block:^(NSTimer *t) {
+            WMDoutuHideBar();
+            if (g_doutuBtnHooked || !WMFeatureOn(@"doutuHideBar")) { [t invalidate]; g_doutuRetryTimer = nil; }
+        }];
+    }
+#endif
 }
 
 // ============================================================
