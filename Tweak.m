@@ -1979,14 +1979,13 @@ static void WMDoutuOpenPanel(void) {
     @try {
         UIView *bar = WMDoutuFindBar();
         if (bar && [bar respondsToSelector:@selector(doutuAction)]) {
-            [bar performSelector:@selector(doutuAction)];
+            ((void (*)(id, SEL))objc_msgSend)(bar, @selector(doutuAction));
             WMLog(@"doutu floating: doutuAction on %@", NSStringFromClass([bar class]));
             return;
         }
         UIViewController *top = WMTopViewController();
         if ([top respondsToSelector:@selector(showDoutuExpressionView:keyword:)]) {
-            [top performSelector:@selector(showDoutuExpressionView:keyword:)
-                      withObject:nil withObject:@""];
+            ((void (*)(id, SEL, id, id))objc_msgSend)(top, @selector(showDoutuExpressionView:keyword:), nil, @"");
             return;
         }
         WMDoutuToast(@"未找到斗图入口：请先进入聊天页，且需同时注入 DouTu");
@@ -2064,6 +2063,21 @@ static id WMDoutuBtnGate(id self, SEL _cmd) {
     return nil;
 }
 
+// 递归清理输入栏上已创建的「斗」按钮（用 C 函数避免 block 自捕获 retain cycle）
+static void WMDoutuCleanWalk(UIView *v, Class c) {
+    if (!v) return;
+    if ([v isKindOfClass:c] && g_doutuBtnOrig) {
+        @try {
+            id b = ((id (*)(id, SEL))g_doutuBtnOrig)(v, @selector(doutuButton));
+            if ([b isKindOfClass:[UIView class]]) {
+                [(UIView *)b setHidden:YES];
+                [(UIView *)b removeFromSuperview];
+            }
+        } @catch (NSException *e) {}
+    }
+    for (UIView *s in v.subviews) WMDoutuCleanWalk(s, c);
+}
+
 static void WMDoutuHideBar(void) {
 #ifdef WM_SAFE_MODE
     return;   // 安全版不 hook 任何微信类方法（仅保留悬浮斗按钮）
@@ -2081,25 +2095,7 @@ static void WMDoutuHideBar(void) {
     // 清理在本 hook 生效前已经创建出来的按钮（用原始 getter 取一次再移除）
     UIWindow *w = WMKeyWindow();
     if (!w || !g_doutuBtnOrig) return;
-    // 遍历所有输入栏实例（不止第一个）
-    void (^clean)(UIView *) = ^(UIView *v) {
-        if (![v isKindOfClass:c]) return;
-        @try {
-            id b = ((id (*)(id, SEL))g_doutuBtnOrig)(v, @selector(doutuButton));
-            if ([b isKindOfClass:[UIView class]]) {
-                [(UIView *)b setHidden:YES];
-                [(UIView *)b removeFromSuperview];
-            }
-        } @catch (NSException *e) {}
-    };
-    // 简单递归遍历
-    __block void (^walk)(UIView *) = nil;
-    walk = ^(UIView *v) {
-        if (!v) return;
-        clean(v);
-        for (UIView *s in v.subviews) walk(s);
-    };
-    walk(w);
+    WMDoutuCleanWalk(w, c);
 }
 
 static void WMDoutuInstall(void) {
