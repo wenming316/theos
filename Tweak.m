@@ -1731,6 +1731,7 @@ static void WMOpenPanel(void) {
 
 // ---- 悬浮球 ----
 static UIButton *g_fab = nil;
+static UIButton *g_doutuFab = nil;   // 前向：WMEnsureFabOnTop 会用到
 static CGPoint g_fabOffset = {0, 0};
 static BOOL g_fabMoved = NO;
 static BOOL g_fabDragging = NO;
@@ -1975,7 +1976,6 @@ static void WMShowDiagnosticAttempt(int depth) {
 // ============================================================
 
 static Class   g_doutuBarClass = nil;     // DouTu 挂 doutuButton/doutuAction 的输入栏类
-static UIButton *g_doutuFab = nil;
 static CGPoint g_doutuFabOffset = {0, 0};
 static BOOL    g_doutuFabMoved = NO;
 static IMP     g_doutuBtnOrig = NULL;     // doutuButton 原始 getter
