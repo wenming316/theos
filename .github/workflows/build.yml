@@ -9,6 +9,8 @@ jobs:
   build:
     name: 在 Ubuntu 上交叉编译（不排队，产出完整版 + 安全版）
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -37,6 +39,22 @@ jobs:
           else
             echo "OK: 安全版不含任何微信类 hook 代码"
           fi
+
+      - name: 发布 dylib 到 dist 分支（供 REST API 直接下载，绕过 artifact 下载限制）
+        run: |
+          set -e
+          mkdir -p /tmp/dist
+          cp WeChatMerged.dylib WeChatMerged_safe.dylib /tmp/dist/
+          cd /tmp/dist
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -q -b dist
+          git add -A
+          git commit -qm "build: ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 上传 dylib
         uses: actions/upload-artifact@v4
